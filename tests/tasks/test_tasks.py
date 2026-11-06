@@ -30,9 +30,6 @@ def _mock_strategy(candidate, qualifier=None):
     """Build a ConnectStrategy that returns a fixed candidate."""
     return ConnectStrategy(
         find_candidate=lambda s: candidate,
-        pre_connect=None,
-        delay=10,
-        action_fraction=1.0,
         qualifier=qualifier or MagicMock(explain=lambda *a, **kw: ""),
     )
 

@@ -19,11 +19,12 @@ The system uses Django with a single SQLite database at `db.sqlite3` (project ro
 
 - **Lead** (`crm/models/lead.py`) — One per LinkedIn profile URL. Stores `first_name`, `last_name`, `company_name`, `linkedin_url` (LinkedIn URL, unique), `description` (full parsed profile JSON), `embedding` (BinaryField storing 384-dim fastembed vector as bytes, with `embedding_array` numpy property accessor). `disqualified` (bool) marks permanent account-level exclusion (self-profile, unreachable profiles). `creation_date`, `update_date`.
 - **Deal** (`crm/models/deal.py`) — Tracks pipeline state. One Deal per Lead per campaign (campaign-scoped via FK). `state` = CharField (ProfileState choices). `outcome` = CharField (Outcome: converted/not_interested/wrong_fit/no_budget/has_solution/bad_timing/unresponsive/unknown). `reason` = qualification reason (free text). `connect_attempts` = retry count. `backoff_hours` = check_pending backoff. `creation_date`, `update_date`.
-- **Campaign** (`linkedin/models.py`) — `name` (unique), `users` (M2M to User for membership), `product_docs`, `campaign_objective`, `booking_link`, `is_freemium` (bool), `action_fraction` (float), `seed_public_ids` (JSONField).
+- **Campaign** (`linkedin/models.py`) — `name` (unique), `users` (M2M to User for membership), `product_docs`, `campaign_objective`, `booking_link`, `seed_public_ids` (JSONField).
 - **LinkedInProfile** (`linkedin/models.py`) — 1:1 with `auth.User`. Stores credentials, rate limits, newsletter preference. Rate-limiting methods: `can_execute()`, `record_action()`, `mark_exhausted()`.
 - **SearchKeyword** (`linkedin/models.py`) — FK to Campaign. Stores `keyword`, `used` (bool), `used_at`.
 - **ActionLog** (`linkedin/models.py`) — FK to LinkedInProfile + Campaign. Tracks `connect` and `follow_up` actions for rate limiting.
-- **Task** (`linkedin/models.py`) — Persistent priority queue for daemon actions. `task_type`, `status`, `scheduled_at`, `payload` (JSONField).
+- **Task** (`linkedin/models.py`) — Persistent priority queue for daemon actions. `task_type` (connect/check_pending/follow_up/catchup_scan/send_catchup), `status`, `scheduled_at`, `payload` (JSONField).
+- **DraftedCatchUp** (`linkedin/models.py`) — One row per LinkedIn Catch Up card. `profile_url` (unique), `name`, `event_type`, `draft_text`, `status` (pending/sent/skipped/failed), `attempts`, `created_at`, `sent_at`.
 - **ChatMessage** (`chat/models.py`) — GenericForeignKey to any object. `content`, `owner`, `answer_to` (threading), `topic`.
 
 ### Profile State Machine
@@ -47,25 +48,25 @@ The daemon is the central orchestrator. It runs continuously using a **persisten
 
 Tasks are ordered by `scheduled_at` timestamp. The worker loop pops the oldest due task and executes it. Task creation is centralized in `linkedin/tasks/scheduler.py`: state transitions (via `set_profile_state`) fire `on_deal_state_entered(deal)`, which enqueues the task implied by the new state. When the queue has no ready task, the daemon calls `scheduler.reconcile(session)` — it recovers stale RUNNING rows, seeds one `connect` per campaign, and re-creates missing tasks for active Deals. This is the retry mechanism: a crashed handler leaves a FAILED task with no successor, and the next idle cycle re-creates it from CRM state.
 
-Three task types (all handler functions in `linkedin/tasks/`, signature: `handle_*(task, session, qualifiers)`):
+Five task types (all handler functions in `linkedin/tasks/`, signature: `handle_*(task, session, qualifiers)`):
 
 | Task Type | Handler | Scope | Description |
 |-----------|---------|-------|-------------|
 | `connect` | `handle_connect` | per-campaign | ML-ranks and sends connection requests |
 | `check_pending` | `handle_check_pending` | per-profile | Checks one PENDING profile for acceptance |
-| `follow_up` | `handle_follow_up` | per-profile | Runs agentic follow-up conversation |
+| `follow_up` | `handle_follow_up` | per-profile | Runs the agentic follow-up, or the deterministic Catch Up sequence |
+| `catchup_scan` | `handle_catchup_scan` | daily | Scrapes the Catch Up page and queues sends |
+| `send_catchup` | `handle_send_catchup` | per-draft | Sends one Catch Up message and creates a CONNECTED Deal |
 
 Daily and weekly rate limiters independently cap totals via `LinkedInProfile` methods (DB-backed via `ActionLog`).
 
-Freemium campaigns use the same `connect` task type; the `ConnectStrategy` dataclass (built by `strategy_for()`) handles differences (candidate sourcing, delay, pre-connect hooks) based on `campaign.is_freemium`.
+The connect window is anchored to daemon start: `scheduler.set_connect_window_anchor()` records it, `align_pending_connects()` pulls leftover connects forward, and `connect_delay_seconds(remaining_quota)` spreads the daily quota across `CONNECT_WINDOW_HOURS` (2). After the quota or window is spent, the next batch opens at the same anchor time tomorrow. The daily Catch Up scan is scheduled `CATCHUP_SCAN_DELAY_SECONDS` after the window closes.
 
 ## Task Handlers (`linkedin/tasks/`)
 
 ### `connect.py` — handle_connect
-- Unified handler for all campaigns via `ConnectStrategy` dataclass.
-- Regular campaigns: `find_candidate()` from `pipeline/pools.py` (composable generators: `ready_source` → `qualify_source` → `search_source`).
-- Freemium campaigns: `find_freemium_candidate()` from `pipeline/freemium_pool.py` with just-in-time Deal creation.
-- Self-reschedules the connect loop via `strategy.compute_delay(elapsed)` calling `scheduler.enqueue_connect()`.
+- Uses the `ConnectStrategy` dataclass and `find_candidate()` from `pipeline/pools.py` (composable generators: `ready_source` → `qualify_source` → `search_source`).
+- Self-reschedules via `scheduler.connect_delay_seconds(remaining_quota)`, which spreads the remaining daily quota across the rest of the 2-hour window.
 - Rate-limited by `LinkedInProfile.can_execute()` / `record_action()`.
 - Next deal-level task (follow_up / check_pending) is enqueued automatically by the scheduler hook when the handler calls `set_profile_state(...)`.
 
@@ -74,8 +75,15 @@ Freemium campaigns use the same `connect` task type; the `ConnectStrategy` datac
 - Uses exponential backoff with multiplicative jitter per profile, stored in `deal.backoff_hours`.
 - On acceptance → enqueues `follow_up` task.
 
+### `catchup.py` — handle_catchup_scan / handle_send_catchup
+- Once a day, just after the connect window: `scan_catchup_cards()` from `actions/catchup.py` reads every pre-filled Catch Up message, classifies the event, and stores a `DraftedCatchUp` row.
+- Queues one `send_catchup` per new draft, spaced 5–10 minutes apart (jittered).
+- `handle_send_catchup` sends through the LinkedIn overlay, creates a CONNECTED Deal in the "Catch Up" campaign, records the follow-up action, and lets the state hook enqueue the first sequence message.
+- Skips leads with any non-FAILED Deal or `Lead.disqualified`; retries failed sends up to `CATCHUP_MAX_ATTEMPTS`.
+
 ### `follow_up.py` — handle_follow_up
-- Runs the agentic follow-up via `run_follow_up_agent()` from `agents/follow_up.py`. Full docs: [`docs/follow_up_agent.md`](docs/follow_up_agent.md).
+- Deals in the "Catch Up" campaign use the deterministic `catchup_messages.md` sequence (`CATCHUP_INTERVALS = [0, 2, 6, 13, 20, 29, 44]`), keyed by `profile_summary["event_type"]`; a synced inbound reply ends the sequence.
+- All other campaigns run the agentic follow-up via `run_follow_up_agent()` from `agents/follow_up.py`. Full docs: [`docs/follow_up_agent.md`](docs/follow_up_agent.md).
 - Agent returns a `FollowUpDecision` (structured output: `send_message`/`mark_completed`/`wait`). Handler executes it deterministically.
 - `send_message`: sends via `send_raw_message()` (popup → direct thread → Voyager API fallback chain), records ActionLog, re-enqueues.
 - `mark_completed`: sets Deal state to COMPLETED with reason.
@@ -91,7 +99,6 @@ Candidate sourcing, qualification, and pool management:
 - **`search_keywords.py`** — `generate_search_keywords()`: calls LLM to generate LinkedIn People search queries from campaign context.
 - **`ready_pool.py`** — GP confidence gate between QUALIFIED and READY_TO_CONNECT. `promote_to_ready()` promotes profiles above `min_ready_to_connect_prob` threshold.
 - **`pools.py`** — Composable generators for regular campaigns. `find_candidate()` → `ready_source()` → `qualify_source()` → `search_source()`.
-- **`freemium_pool.py`** — `find_freemium_candidate()`: queries `Lead` for embedded leads without a Deal in the campaign.
 
 ## API Client (`linkedin/api/`)
 
@@ -119,6 +126,7 @@ Low-level, reusable browser actions composed by the task handlers:
 - **`conversations.py`** — `get_conversation()`: retrieves past messages with a LinkedIn profile via API scan with navigation fallback.
 - **`profile.py`** — `scrape_profile()`: calls Voyager API.
 - **`search.py`** — `visit_profile()`: navigates to profile + discovers/enriches nearby `/in/` URLs. `search_people()`: LinkedIn People search with pagination + discovery.
+- **`catchup.py`** — `scan_catchup_cards()`: reads the pre-filled messages from `/mynetwork/catch-up/`. `send_catchup_message()`: sends one through the overlay. `classify_event()`: maps message text to a follow-up sequence.
 
 ## Database Operations (`linkedin/db/`)
 
@@ -126,7 +134,7 @@ Profile CRUD backed by Django models:
 
 - **`urls.py`** — `url_to_public_id()`, `public_id_to_url()`.
 - **`leads.py`** — Lead CRUD: `lead_exists()`, `create_enriched_lead()`, `promote_lead_to_deal()`, `get_leads_for_qualification()`, `disqualify_lead()`, `lead_profile_by_id()`.
-- **`deals.py`** — Deal/state operations: `set_profile_state()`, `get_qualified_profiles()`, `get_ready_to_connect_profiles()`, `get_profile_dict_for_public_id()`, `increment_connect_attempts()`, `create_disqualified_deal()`, `create_freemium_deal()`.
+- **`deals.py`** — Deal/state operations: `set_profile_state()`, `get_qualified_profiles()`, `get_ready_to_connect_profiles()`, `get_profile_dict_for_public_id()`, `increment_connect_attempts()`, `create_disqualified_deal()`.
 - **`enrichment.py`** — Lazy enrichment/embedding: `ensure_lead_enriched()`, `ensure_profile_embedded()`, `load_embedding()`.
 - **`chat.py`** — `sync_conversation()`: fetches messages from Voyager API, upserts `ChatMessage` rows by `linkedin_urn`, folds new messages into `Deal.chat_summary` via `update_chat_summary()`. `save_chat_message()` for manual inserts.
 - **`summaries.py`** — Lazy mem0-style fact summaries. `materialize_profile_summary_if_missing()`: one-time profile fact extraction. `update_chat_summary()`: incremental chat fact extraction + `reconcile_facts()` (ADD/UPDATE/DELETE/NONE events). See [`docs/follow_up_agent.md`](docs/follow_up_agent.md) for details.
@@ -150,11 +158,6 @@ Profile CRUD backed by Django models:
 - **`warm_start(X, y)`** — Bulk-loads historical labels and fits once (used on daemon restart).
 - **Cold start**: GPR needs both positive and negative labels to fit. Until then, `predict`/`compute_bald` return `None`.
 
-### `qualifier.py` — KitQualifier
-
-- Standalone qualifier for freemium campaigns. Wraps a pre-trained sklearn-compatible model as a black-box scorer. No inner BayesianQualifier.
-- `rank_profiles(profiles, session)` sorts by raw score (descending).
-
 ### `embeddings.py`
 
 - Uses `fastembed` for embedding generation (model configurable, default BAAI/bge-small-en-v1.5).
@@ -164,10 +167,6 @@ Profile CRUD backed by Django models:
 ### `profile_text.py`
 
 - `build_profile_text()` — Concatenates all text fields from a profile dict (headline, summary, positions, educations, etc.), lowercased. Used as input for embedding generation.
-
-### `hub.py`
-
-- `fetch_kit()` — Downloads freemium campaign kit from HuggingFace (`eracle/campaign-kit`), loads `config.json` + `model.joblib`. Cached after first attempt.
 
 ## Exceptions (`linkedin/exceptions.py`)
 

@@ -62,8 +62,6 @@ class Campaign(models.Model):
     product_docs = models.TextField(blank=True)
     campaign_objective = models.TextField(blank=True)
     booking_link = models.URLField(max_length=500, blank=True)
-    is_freemium = models.BooleanField(default=False)
-    action_fraction = models.FloatField(default=0.2)
     seed_public_ids = models.JSONField(default=list, blank=True)
     model_blob = models.BinaryField(null=True, blank=True)
 
@@ -125,6 +123,15 @@ class LinkedInProfile(models.Model):
                 return False
 
         return True
+
+    def remaining_quota(self, action_type: str) -> int:
+        """Remaining daily allowance for *action_type* (0 when exhausted)."""
+        daily_field, _ = _RATE_LIMIT_FIELDS[action_type]
+        self.refresh_from_db(fields=[daily_field])
+        limit = getattr(self, daily_field)
+        if limit is None:
+            return 10**9
+        return max(limit - self._daily_count(action_type), 0)
 
     def record_action(self, action_type: str, campaign: Campaign) -> None:
         """Persist a rate-limited action."""
@@ -227,6 +234,8 @@ class Task(models.Model):
         CONNECT = "connect"
         CHECK_PENDING = "check_pending"
         FOLLOW_UP = "follow_up"
+        CATCHUP_SCAN = "catchup_scan"
+        SEND_CATCHUP = "send_catchup"
 
     class Status(models.TextChoices):
         PENDING = "pending"
@@ -266,3 +275,30 @@ class Task(models.Model):
     def mark_failed(self):
         self.status = self.Status.FAILED
         self.save(update_fields=["status"])
+
+
+class DraftedCatchUp(models.Model):
+    """A pre-filled LinkedIn Catch Up message awaiting send."""
+
+    class Status(models.TextChoices):
+        PENDING = "pending"
+        SENT = "sent"
+        SKIPPED = "skipped"
+        FAILED = "failed"
+
+    profile_url = models.URLField(max_length=500, unique=True)
+    name = models.CharField(max_length=200)
+    event_type = models.CharField(max_length=100)
+    draft_text = models.TextField()
+    status = models.CharField(
+        max_length=20, choices=Status.choices, default=Status.PENDING,
+    )
+    attempts = models.PositiveIntegerField(default=0)
+    created_at = models.DateTimeField(auto_now_add=True)
+    sent_at = models.DateTimeField(null=True, blank=True)
+
+    class Meta:
+        app_label = "linkedin"
+
+    def __str__(self):
+        return f"CatchUp draft: {self.name} ({self.event_type})"

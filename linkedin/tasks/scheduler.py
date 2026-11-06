@@ -33,7 +33,13 @@ from datetime import timedelta
 
 from django.utils import timezone
 
-from linkedin.conf import CAMPAIGN_CONFIG
+from linkedin.conf import (
+    CAMPAIGN_CONFIG,
+    CATCHUP_SCAN_DELAY_SECONDS,
+    CONNECT_WINDOW_HOURS,
+    CONNECT_WINDOW_JITTER,
+    CONNECT_WINDOW_MIN_INTERVAL_SECONDS,
+)
 from linkedin.enums import ProfileState
 from linkedin.models import Task
 
@@ -122,16 +128,136 @@ def enqueue_follow_up(
     )
 
 
-# ── Delay helpers ─────────────────────────────────────────────────────
-
-
-def seconds_until_tomorrow() -> float:
-    """Seconds until 00:00 local time — used for daily rate-limit waits."""
-    now = timezone.now()
-    tomorrow = (now + datetime.timedelta(days=1)).replace(
-        hour=0, minute=0, second=0, microsecond=0,
+def enqueue_catchup_scan(delay_seconds: float = 0) -> None:
+    """Enqueue the daily Catch Up scan (deduplicated)."""
+    _insert_task(
+        task_type=Task.TaskType.CATCHUP_SCAN,
+        payload={},
+        delay_seconds=delay_seconds,
+        dedup_keys=[],
     )
-    return (tomorrow - now).total_seconds()
+
+
+def enqueue_send_catchup(draft_id: int, delay_seconds: float = 60) -> None:
+    """Enqueue a send task for one captured Catch Up draft."""
+    _insert_task(
+        task_type=Task.TaskType.SEND_CATCHUP,
+        payload={"draft_id": draft_id},
+        delay_seconds=delay_seconds,
+        dedup_keys=["draft_id"],
+    )
+
+
+# ── Connect window ────────────────────────────────────────────────────
+#
+# The daily connect batch is anchored to daemon start (`make up` /
+# `manage.py rundaemon`): the first connect fires immediately, then the
+# remaining quota is spread evenly across CONNECT_WINDOW_HOURS. Once the
+# quota or the window is spent, the next batch opens at the same anchor
+# time tomorrow. The anchor is process-local on purpose — restarting the
+# daemon starts a fresh window.
+
+_connect_window_anchor: datetime.datetime | None = None
+
+
+def set_connect_window_anchor(
+    when: datetime.datetime | None = None,
+) -> datetime.datetime:
+    """Anchor today's connect window to daemon start."""
+    global _connect_window_anchor
+    _connect_window_anchor = when or timezone.now()
+    return _connect_window_anchor
+
+
+def _anchor(now: datetime.datetime) -> datetime.datetime:
+    return _connect_window_anchor or set_connect_window_anchor(now)
+
+
+def _window_end(anchor: datetime.datetime) -> datetime.datetime:
+    return anchor + timedelta(hours=CONNECT_WINDOW_HOURS)
+
+
+def _seconds_until_next_window(
+    now: datetime.datetime,
+    anchor: datetime.datetime,
+) -> float:
+    next_anchor = anchor
+    while next_anchor <= now:
+        next_anchor += timedelta(days=1)
+    return (next_anchor - now).total_seconds()
+
+
+def seconds_until_connect_window(
+    now: datetime.datetime | None = None,
+) -> float:
+    """Seconds until the next window opens; 0 while the window is open."""
+    now = now or timezone.now()
+    anchor = _anchor(now)
+    end = _window_end(anchor)
+    if now < anchor:
+        return (anchor - now).total_seconds()
+    if now < end:
+        return 0.0
+    return _seconds_until_next_window(now, anchor)
+
+
+def connect_delay_seconds(
+    remaining_quota: int,
+    now: datetime.datetime | None = None,
+) -> float:
+    """Evenly space the remaining quota over the rest of the window."""
+    now = now or timezone.now()
+    anchor = _anchor(now)
+    end = _window_end(anchor)
+    if remaining_quota <= 0 or now >= end:
+        return _seconds_until_next_window(now, anchor)
+    base = (end - now).total_seconds() / remaining_quota
+    base = max(base, CONNECT_WINDOW_MIN_INTERVAL_SECONDS)
+    # One-sided downward jitter: every gap is at most the even share, so the
+    # batch cannot drift past the window end.
+    factor = 1 - random.uniform(0, CONNECT_WINDOW_JITTER)
+    return max(CONNECT_WINDOW_MIN_INTERVAL_SECONDS, base * factor)
+
+
+def align_pending_connects(
+    now: datetime.datetime | None = None,
+) -> int:
+    """Pull pending connect tasks forward to the current window.
+
+    Called once at daemon start. Tasks left over from a previous process may
+    be scheduled hours or days ahead; the new process owns the window now.
+    """
+    now = now or timezone.now()
+    anchor = _anchor(now)
+    target = max(now, anchor)
+    return Task.objects.filter(
+        task_type=Task.TaskType.CONNECT,
+        status=Task.Status.PENDING,
+    ).update(scheduled_at=target)
+
+
+def catchup_scan_delay_seconds(
+    now: datetime.datetime | None = None,
+) -> float:
+    """Seconds until the daily Catch Up scan (just after the connect window)."""
+    now = now or timezone.now()
+    anchor = _anchor(now)
+    target = _window_end(anchor) + timedelta(seconds=CATCHUP_SCAN_DELAY_SECONDS)
+    while target <= now:
+        target += timedelta(days=1)
+    return (target - now).total_seconds()
+
+
+def align_pending_catchup_scans(
+    now: datetime.datetime | None = None,
+) -> int:
+    """Move a leftover scan task to this process's post-window slot."""
+    now = now or timezone.now()
+    target = now + timedelta(seconds=catchup_scan_delay_seconds(now))
+    return Task.objects.filter(
+        task_type=Task.TaskType.CATCHUP_SCAN,
+        status=Task.Status.PENDING,
+    ).update(scheduled_at=target)
 
 
 # ── State-transition hook ─────────────────────────────────────────────
@@ -174,11 +300,34 @@ def _recover_stale_running_tasks() -> int:
     return count
 
 
+def drop_catchup_connect_tasks(campaigns) -> int:
+    """Delete pending connect tasks for the Catch Up campaign.
+
+    Catch Up skips qualification and connection requests entirely; a leftover
+    connect task would otherwise reach ``find_candidate()`` without a qualifier.
+    """
+    from linkedin.tasks.catchup import is_catchup_campaign
+
+    deleted = 0
+    for campaign in campaigns:
+        if not is_catchup_campaign(campaign):
+            continue
+        deleted += Task.objects.filter(
+            task_type=Task.TaskType.CONNECT,
+            status=Task.Status.PENDING,
+            payload__campaign_id=campaign.pk,
+        ).delete()[0]
+    return deleted
+
+
 def _seed_connect_tasks(session) -> None:
-    """Ensure every campaign has a pending connect task."""
+    """Ensure every regular campaign has a pending connect task."""
+    from linkedin.tasks.catchup import is_catchup_campaign
+
     for campaign in session.campaigns:
-        delay = CAMPAIGN_CONFIG["connect_delay_seconds"] if campaign.is_freemium else 0
-        enqueue_connect(campaign.pk, delay_seconds=delay)
+        if is_catchup_campaign(campaign):
+            continue
+        enqueue_connect(campaign.pk, delay_seconds=0)
 
 
 def _seed_deal_tasks(session) -> None:
@@ -199,6 +348,20 @@ def _seed_deal_tasks(session) -> None:
             on_deal_state_entered(deal)
 
 
+def _seed_catchup_scan() -> None:
+    """Ensure exactly one Catch Up scan is pending."""
+    from linkedin.conf import CATCHUP_ENABLED
+
+    if not CATCHUP_ENABLED:
+        return
+    if Task.objects.filter(
+        task_type=Task.TaskType.CATCHUP_SCAN,
+        status=Task.Status.PENDING,
+    ).exists():
+        return
+    enqueue_catchup_scan(delay_seconds=catchup_scan_delay_seconds())
+
+
 def reconcile(session) -> None:
     """Reconcile the Task queue with CRM state.
 
@@ -209,6 +372,7 @@ def reconcile(session) -> None:
     _recover_stale_running_tasks()
     _seed_connect_tasks(session)
     _seed_deal_tasks(session)
+    _seed_catchup_scan()
 
     pending_count = Task.objects.pending().count()
     logger.info("Task queue reconciled: %d pending tasks", pending_count)

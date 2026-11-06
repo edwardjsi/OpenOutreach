@@ -55,14 +55,32 @@ REST_DAYS = (5, 6)      # 0=Mon … 6=Sun; default Sat+Sun off
 # ----------------------------------------------------------------------
 # Campaign config (timing + ML defaults — hardcoded, no YAML)
 # ----------------------------------------------------------------------
+# The daily connect batch is anchored to daemon start (`make up` /
+# `manage.py rundaemon`). The daemon spreads `connect_daily_limit` across
+# CONNECT_WINDOW_HOURS, jitters each gap, then opens the next batch at the
+# same anchor time tomorrow.
+CONNECT_WINDOW_HOURS = 2
+CONNECT_WINDOW_JITTER = 0.15
+CONNECT_WINDOW_MIN_INTERVAL_SECONDS = 60
+
+# ----------------------------------------------------------------------
+# Catch Up automation
+# Once a day, shortly after the connect window closes, the daemon scrapes
+# LinkedIn's Catch Up page, sends the pre-filled messages, and runs the
+# deterministic follow-up sequence from catchup_messages.md.
+# ----------------------------------------------------------------------
+CATCHUP_ENABLED = True
+CATCHUP_SCAN_DELAY_SECONDS = 600          # 10 min after the connect window
+CATCHUP_SEND_MIN_DELAY_SECONDS = 300      # 5 min between catch-up sends
+CATCHUP_SEND_MAX_DELAY_SECONDS = 600
+CATCHUP_MAX_ATTEMPTS = 3
+
 CAMPAIGN_CONFIG = {
     "check_pending_recheck_after_hours": 24,
-    "min_action_interval": 120,
     "qualification_n_mc_samples": 100,
     "min_ready_to_connect_prob": 0.9,
     "min_positive_pool_prob": 0.20,
     "embedding_model": "BAAI/bge-small-en-v1.5",
-    "connect_delay_seconds": 10,
     "connect_no_candidate_delay_seconds": 300,
     "enrich_min_delay_seconds": 6,
     "enrich_max_delay_seconds": 10,
@@ -72,5 +90,3 @@ CAMPAIGN_CONFIG = {
     "break_min_seconds": 600,    # 10 min
     "break_max_seconds": 1200,   # 20 min
 }
-
-

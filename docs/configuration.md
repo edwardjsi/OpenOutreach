@@ -26,8 +26,6 @@ Django Admin (`/admin/`) or created during interactive onboarding.
 | `product_docs` | text | Product/service description. Used by LLM qualification, follow-up agent, and search keyword generation. |
 | `campaign_objective` | text | Campaign goal. Used by LLM qualification, follow-up agent, and search keyword generation. |
 | `booking_link` | string | URL included in follow-up messages when suggesting a meeting. |
-| `is_freemium` | boolean | Whether this is a freemium campaign (uses KitQualifier instead of BayesianQualifier). |
-| `action_fraction` | float | Target fraction of total connections for freemium campaigns. |
 
 ## Account Settings (Django Model)
 
@@ -74,14 +72,28 @@ Timing and ML defaults are hardcoded in `linkedin/conf.py`. These are not user-c
 | `burst_max_seconds` | `3900` | Max work burst (65 min). Actual burst is `random.uniform(min, max)`. |
 | `break_min_seconds` | `600` | Min break length (10 min) after each burst. |
 | `break_max_seconds` | `1200` | Max break length (20 min). |
-| `min_action_interval` | `120` | Minimum seconds between major actions. |
 | `qualification_n_mc_samples` | `100` | Monte Carlo samples for BALD computation. |
 | `min_ready_to_connect_prob` | `0.9` | GP probability threshold for promoting QUALIFIED to READY_TO_CONNECT. |
 | `min_positive_pool_prob` | `0.20` | P(f > 0.5) threshold for positive pool check in exploit mode. |
 | `embedding_model` | `BAAI/bge-small-en-v1.5` | FastEmbed model for 384-dim profile embeddings. |
-| `connect_delay_seconds` | `10` | Delay between connect tasks. |
 | `connect_no_candidate_delay_seconds` | `300` | Delay when candidate pool is empty. |
 | `check_pending_jitter_factor` | `0.2` | Multiplicative jitter factor for backoff. |
+
+Connect pacing is controlled by module-level constants (not `CAMPAIGN_CONFIG`):
+`CONNECT_WINDOW_HOURS` (2), `CONNECT_WINDOW_JITTER` (0.15), and
+`CONNECT_WINDOW_MIN_INTERVAL_SECONDS` (60). The window is anchored to daemon
+start; the daily quota comes from `LinkedInProfile.connect_daily_limit`. The
+remaining quota is spread evenly across the rest of the window, and the next
+batch opens at the same anchor time the following day.
+
+Catch Up automation constants:
+
+- `CATCHUP_ENABLED` (`True`) — master switch.
+- `CATCHUP_SCAN_DELAY_SECONDS` (`600`) — delay after the connect window closes before the daily scan.
+- `CATCHUP_SEND_MIN_DELAY_SECONDS` / `CATCHUP_SEND_MAX_DELAY_SECONDS` (`300` / `600`) — spacing between queued catch-up sends.
+- `CATCHUP_MAX_ATTEMPTS` (`3`) — send attempts before a draft is marked failed.
+
+Catch Up messages and the deterministic follow-up sequences live in `catchup_messages.md` at the project root.
 
 Other constants: `MIN_DELAY` (5s) / `MAX_DELAY` (8s) for human-like wait timing.
 

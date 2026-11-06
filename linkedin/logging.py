@@ -4,8 +4,18 @@ from __future__ import annotations
 
 import logging
 import sys
+from datetime import datetime, timedelta, timezone
+from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
 from termcolor import colored
+
+# Log timestamps are display-only; the daemon's scheduling still uses Django's
+# configured timezone. Indian local time was requested for log readability.
+try:
+    LOG_TIMEZONE = ZoneInfo("Asia/Kolkata")
+except ZoneInfoNotFoundError:
+    # Minimal images without the system tz database: fixed IST offset.
+    LOG_TIMEZONE = timezone(timedelta(hours=5, minutes=30))
 
 # ── Banner ──────────────────────────────────────────────────────────
 
@@ -46,14 +56,20 @@ _LEVEL_LABELS = {
 
 
 class ColoredFormatter(logging.Formatter):
-    """Compact colored formatter: ``[LVL] message``."""
+    """Compact colored formatter: ``[LVL] YYYY-MM-DD HH:MM:SS IST message``."""
+
+    @staticmethod
+    def _timestamp(record: logging.LogRecord) -> str:
+        return datetime.fromtimestamp(record.created, tz=LOG_TIMEZONE).strftime(
+            "%Y-%m-%d %H:%M:%S IST",
+        )
 
     def format(self, record: logging.LogRecord) -> str:
         msg = super().format(record)
         color, attrs = _LEVEL_COLORS.get(record.levelno, (None, []))
         label = _LEVEL_LABELS.get(record.levelno, "???")
         prefix = colored(f"[{label}]", color, attrs=attrs) if color else f"[{label}]"
-        return f"{prefix} {msg}"
+        return f"{prefix} {self._timestamp(record)} {msg}"
 
 
 # ── Public API ──────────────────────────────────────────────────────

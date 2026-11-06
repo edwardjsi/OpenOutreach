@@ -182,10 +182,16 @@ interval is 72 hours if the agent doesn't specify one. Rate-limited to
                           └─────────────┘
 ```
 
-## Freemium Campaigns
+## Catch Up Campaign
 
-Freemium campaigns skip qualification, READY_TO_CONNECT, and search entirely.
-They query `Lead` for any embedded lead without a Deal in their
-campaign (excluding permanently disqualified leads), ranked by `KitQualifier`.
-Profiles go straight to connect, with delay scaled by `action_fraction` to
-maintain a target ratio of freemium vs regular connections.
+Catch Up bypasses discovery, qualification, and connection requests. Once a day,
+shortly after the connect window closes, the daemon scrapes
+`/mynetwork/catch-up/`, stores each pre-filled message as a `DraftedCatchUp`,
+and sends it through the LinkedIn overlay. Each successful send creates a
+CONNECTED Deal in the "Catch Up" campaign and starts the deterministic sequence
+in `catchup_messages.md` (Day 0, 2, 6, 13, 20, 29, 44). An inbound reply ends
+the sequence; an exhausted sequence marks the Deal COMPLETED with the
+`unresponsive` outcome.
+
+Leads with any non-FAILED Deal or `Lead.disqualified` are skipped, so Catch Up
+never double-messages an active pipeline entry.

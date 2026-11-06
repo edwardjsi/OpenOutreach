@@ -131,15 +131,16 @@ def start_browser_session(session: "AccountSession"):
         _save_cookies(session)
         logger.info(colored("Login successful – session saved", "green", attrs=["bold"]))
     else:
-        session.page.goto(LINKEDIN_FEED_URL)
-        dismiss_comply_gate(session.page)
+        # Use the robust navigation helper to load the feed and verify the URL.
+        # This avoids the default "load" wait which can hang on LinkedIn's heavy page.
         goto_page(
             session,
-            action=lambda: None,
+            action=lambda: session.page.goto(LINKEDIN_FEED_URL),
             expected_url_pattern="/feed",
             timeout=BROWSER_DEFAULT_TIMEOUT_MS,
             error_message="Saved session invalid",
         )
+        dismiss_comply_gate(session.page)
 
     # "domcontentloaded" — "load" waits for every subresource (analytics
     # beacons, lazy media) and on LinkedIn that event may never fire,

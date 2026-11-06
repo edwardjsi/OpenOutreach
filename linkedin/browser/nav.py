@@ -80,6 +80,9 @@ def resolve_locator(page, candidates, timeout_per_ms: int = 5000):
 
 
 TOP_CARD_SELECTORS = [
+    'section[aria-label="Primary content"]',
+    'main section:has(a[componentkey^="ConnectButtonstate:"])',
+    'section:has(a[componentkey^="ConnectButtonstate:"])',
     'section:has(div.top-card-background-hero-image)',
     'section[data-member-id]',
     'section.artdeco-card:has(> div.pv-top-card)',

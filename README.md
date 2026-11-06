@@ -213,8 +213,8 @@ Configure rate limits and behavior via Django Admin (LinkedInProfile + Campaign 
 │   ├── models.py                    # Django models (Campaign, LinkedInProfile, Task, etc.)
 │   ├── onboarding.py                # Interactive onboarding (campaign, credentials, LLM config)
 │   ├── pipeline/                    # Candidate sourcing, qualification, pool management
-│   ├── setup/                       # GDPR, self-profile, freemium campaign setup
-│   └── tasks/                       # Task handlers (connect, check_pending, follow_up)
+│   ├── setup/                       # GDPR and self-profile setup
+│   └── tasks/                       # Task handlers (connect, check_pending, follow_up, catchup)
 ├── manage.py                         # Django management (no args defaults to rundaemon)
 ├── local.yml                        # Docker Compose
 └── Makefile                         # Shortcuts (setup, run, admin, test)

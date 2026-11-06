@@ -1,15 +1,11 @@
 # linkedin/tasks/connect.py
-"""Connect task — pulls one candidate, connects, self-reschedules.
-
-Works for both regular and freemium campaigns via ConnectStrategy.
-"""
+"""Connect task — pulls one candidate, connects, self-reschedules."""
 from __future__ import annotations
 
 import logging
 from dataclasses import dataclass
 from typing import Callable
 
-from django.utils import timezone
 from termcolor import colored
 
 from linkedin.conf import CAMPAIGN_CONFIG
@@ -27,42 +23,16 @@ MAX_CONNECT_ATTEMPTS = 3
 @dataclass
 class ConnectStrategy:
     find_candidate: Callable
-    pre_connect: Callable | None
-    delay: float
-    action_fraction: float  # 1.0 = always fire at base delay
     qualifier: object
-
-    def compute_delay(self, elapsed: float) -> float:
-        """Delay until next connect, scaled by elapsed execution time for freemium campaigns."""
-        if self.action_fraction >= 1.0:
-            return self.delay
-        return max(self.delay, elapsed * (1 - self.action_fraction) / self.action_fraction)
 
 
 def strategy_for(campaign, qualifiers):
-    """Build the right ConnectStrategy based on campaign type."""
-    qualifier = qualifiers.get(campaign.pk)
-
-    if campaign.is_freemium:
-        from linkedin.db.deals import create_freemium_deal
-        from linkedin.pipeline.freemium_pool import find_freemium_candidate
-
-        fraction = campaign.action_fraction
-        return ConnectStrategy(
-            find_candidate=lambda s: find_freemium_candidate(s, qualifier),
-            pre_connect=lambda s, pid: create_freemium_deal(s, pid),
-            delay=CAMPAIGN_CONFIG["connect_delay_seconds"],
-            action_fraction=fraction,
-            qualifier=qualifier,
-        )
-
+    """Build the connect strategy for a campaign."""
     from linkedin.pipeline.pools import find_candidate
 
+    qualifier = qualifiers.get(campaign.pk)
     return ConnectStrategy(
         find_candidate=lambda s: find_candidate(s, qualifier),
-        pre_connect=None,
-        delay=CAMPAIGN_CONFIG["connect_delay_seconds"],
-        action_fraction=1.0,
         qualifier=qualifier,
     )
 
@@ -70,20 +40,35 @@ def strategy_for(campaign, qualifiers):
 def handle_connect(task, session, qualifiers):
     from linkedin.actions.connect import send_connection_request
     from linkedin.actions.status import get_connection_status
-    from linkedin.tasks.scheduler import enqueue_connect, seconds_until_tomorrow
+    from linkedin.tasks.scheduler import (
+        connect_delay_seconds,
+        enqueue_connect,
+        seconds_until_connect_window,
+    )
 
     cfg = CAMPAIGN_CONFIG
     campaign = session.campaign
     campaign_id = campaign.pk
+
+    # Catch Up deals are messaged directly and have no qualification model.
+    # Any connect task left over for that campaign is stale; finish it quietly.
+    if qualifiers.get(campaign.pk) is None:
+        logger.warning(
+            "[%s] connect skipped: campaign has no qualifier", campaign,
+        )
+        return
+
     strategy = strategy_for(campaign, qualifiers)
 
     def _reschedule():
-        elapsed = (timezone.now() - task.started_at).total_seconds() if task.started_at else 0
-        enqueue_connect(campaign_id, delay_seconds=strategy.compute_delay(elapsed))
+        remaining = session.linkedin_profile.remaining_quota(
+            ActionLog.ActionType.CONNECT,
+        )
+        enqueue_connect(campaign_id, delay_seconds=connect_delay_seconds(remaining))
 
     # --- Rate limit check ---
     if not session.linkedin_profile.can_execute(ActionLog.ActionType.CONNECT):
-        enqueue_connect(campaign_id, delay_seconds=seconds_until_tomorrow())
+        enqueue_connect(campaign_id, delay_seconds=seconds_until_connect_window())
         return
 
     # --- Get candidate ---
@@ -94,10 +79,6 @@ def handle_connect(task, session, qualifiers):
 
     public_id = candidate["public_identifier"]
     profile = candidate.get("profile") or candidate
-
-    # Freemium campaigns need a Deal before set_profile_state
-    if strategy.pre_connect:
-        strategy.pre_connect(session, public_id)
 
     from crm.models import Deal
 
@@ -143,7 +124,7 @@ def handle_connect(task, session, qualifiers):
     except ReachedConnectionLimit as e:
         logger.warning("Rate limited: %s", e)
         session.linkedin_profile.mark_exhausted(ActionLog.ActionType.CONNECT)
-        enqueue_connect(campaign_id, delay_seconds=seconds_until_tomorrow())
+        enqueue_connect(campaign_id, delay_seconds=seconds_until_connect_window())
         return
     except ProfileInaccessibleError as e:
         logger.warning("Profile inaccessible — marking FAILED: %s", e)
@@ -154,5 +135,4 @@ def handle_connect(task, session, qualifiers):
         set_profile_state(session, public_id, ProfileState.FAILED.value)
 
     _reschedule()
-
 
