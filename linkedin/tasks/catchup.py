@@ -10,8 +10,6 @@ from django.utils import timezone
 from linkedin.conf import (
     CATCHUP_ENABLED,
     CATCHUP_MAX_ATTEMPTS,
-    CATCHUP_SEND_MAX_DELAY_SECONDS,
-    CATCHUP_SEND_MIN_DELAY_SECONDS,
 )
 from linkedin.enums import ProfileState
 from linkedin.models import ActionLog, DraftedCatchUp
@@ -20,10 +18,7 @@ from linkedin.url_utils import url_to_public_id
 logger = logging.getLogger(__name__)
 
 CATCHUP_CAMPAIGN_NAME = "Catch Up"
-
-
-def is_catchup_campaign(campaign) -> bool:
-    return bool(campaign) and campaign.name == CATCHUP_CAMPAIGN_NAME
+CATCHUP_SEQUENCE_FILE = "catchup_messages.md"
 
 
 def get_catchup_campaign(session):
@@ -34,8 +29,19 @@ def get_catchup_campaign(session):
         name=CATCHUP_CAMPAIGN_NAME,
         defaults={
             "campaign_objective": "Automated LinkedIn Catch Up messages.",
+            "kind": Campaign.Kind.SEQUENCE,
+            "sequence_file": CATCHUP_SEQUENCE_FILE,
         },
     )
+    updates = []
+    if campaign.kind != Campaign.Kind.SEQUENCE:
+        campaign.kind = Campaign.Kind.SEQUENCE
+        updates.append("kind")
+    if not campaign.sequence_file:
+        campaign.sequence_file = CATCHUP_SEQUENCE_FILE
+        updates.append("sequence_file")
+    if updates:
+        campaign.save(update_fields=updates)
     campaign.users.add(session.django_user)
     return campaign
 
@@ -52,22 +58,26 @@ def _already_engaged(public_id: str) -> bool:
 
 
 def _should_skip(public_id: str) -> bool:
-    from crm.models import Lead
+    """True when the lead already has a non-failed Deal in some campaign.
 
-    lead = Lead.objects.filter(public_identifier=public_id).first()
-    if lead and lead.disqualified:
-        return True
+    ``Lead.disqualified`` is deliberately not consulted: it is set when a
+    *connection request* could not be sent, which says nothing about whether
+    the person can be messaged. A Catch Up card only exists for someone who is
+    already reachable — in practice, "no Connect button" usually means the two
+    accounts are already connected.
+    """
     return _already_engaged(public_id)
 
 
 def _jitter(seconds: float) -> float:
-    return seconds + random.uniform(0, 60)
+    return seconds * random.uniform(0.9, 1.0)
 
 
 def handle_catchup_scan(task, session, qualifiers):
     """Daily scan: capture Catch Up cards and queue one send per draft."""
     from linkedin.actions.catchup import scan_catchup_cards
     from linkedin.tasks.scheduler import (
+        catchup_send_interval_seconds,
         catchup_scan_delay_seconds,
         enqueue_catchup_scan,
         enqueue_send_catchup,
@@ -84,10 +94,7 @@ def handle_catchup_scan(task, session, qualifiers):
         enqueue_catchup_scan(delay_seconds=catchup_scan_delay_seconds())
         return
 
-    queued = 0
-    delay = CATCHUP_SEND_MIN_DELAY_SECONDS
-    spacing = (CATCHUP_SEND_MIN_DELAY_SECONDS + CATCHUP_SEND_MAX_DELAY_SECONDS) / 2
-
+    eligible = []
     for card in cards:
         public_id = url_to_public_id(card["profile_url"])
         if not public_id or _should_skip(public_id):
@@ -108,9 +115,13 @@ def handle_catchup_scan(task, session, qualifiers):
             draft.save(update_fields=["status"])
             continue
 
-        enqueue_send_catchup(draft.pk, delay_seconds=_jitter(delay))
-        queued += 1
-        delay += spacing
+        eligible.append(draft)
+
+    # Fit the whole batch before the dedicated message hour starts.
+    spacing = catchup_send_interval_seconds(len(eligible))
+    for index, draft in enumerate(eligible):
+        enqueue_send_catchup(draft.pk, delay_seconds=_jitter(index * spacing))
+    queued = len(eligible)
 
     logger.info(
         "Catch Up scan: %d card(s), %d send(s) queued", len(cards), queued,
@@ -145,12 +156,14 @@ def handle_send_catchup(task, session, qualifiers):
         logger.info("Catch Up: skipped %s (already engaged)", draft.name)
         return
 
-    if not session.linkedin_profile.can_execute(ActionLog.ActionType.FOLLOW_UP):
-        enqueue_send_catchup(draft.pk, delay_seconds=3600)
-        return
-
     campaign = get_catchup_campaign(session)
     session.campaign = campaign
+
+    if not session.linkedin_profile.can_execute(
+        ActionLog.ActionType.FOLLOW_UP, campaign=campaign,
+    ):
+        enqueue_send_catchup(draft.pk, delay_seconds=3600)
+        return
 
     try:
         send_catchup_message(session, draft.name, draft.draft_text)
@@ -182,10 +195,10 @@ def handle_send_catchup(task, session, qualifiers):
         lead.save(update_fields=["linkedin_url"])
 
     summary = {
-        "event_type": draft.event_type,
-        "name": draft.name,
-        "catchup_sent_at": now.isoformat(),
-        "catchup_msg_index": 0,
+        "seq_event_type": draft.event_type,
+        "seq_name": draft.name,
+        "seq_started_at": now.isoformat(),
+        "seq_msg_index": 0,
     }
     deal, created = Deal.objects.get_or_create(
         lead=lead,
@@ -199,11 +212,11 @@ def handle_send_catchup(task, session, qualifiers):
             return
         merged = dict(deal.profile_summary or {})
         merged.update({
-            "event_type": draft.event_type,
-            "name": draft.name,
-            "catchup_sent_at": merged.get("catchup_sent_at") or now.isoformat(),
+            "seq_event_type": draft.event_type,
+            "seq_name": draft.name,
+            "seq_started_at": merged.get("seq_started_at") or now.isoformat(),
         })
-        merged.setdefault("catchup_msg_index", 0)
+        merged.setdefault("seq_msg_index", 0)
         deal.profile_summary = merged
         deal.state = ProfileState.CONNECTED.value
         deal.save(update_fields=["profile_summary", "state"])

@@ -1,6 +1,7 @@
 # tests/test_catchup.py
 """Catch Up automation: event classification, scanning, sending, sequences."""
 from datetime import timedelta
+from types import SimpleNamespace
 from unittest.mock import patch
 
 import pytest
@@ -9,19 +10,22 @@ from django.utils import timezone
 
 from chat.models import ChatMessage
 from crm.models import Deal, Lead
-from linkedin.actions.catchup import classify_event
+from linkedin.actions.catchup import classify_event, parse_message_label
 from linkedin.models import ActionLog, Campaign, DraftedCatchUp, Task
 from linkedin.tasks import scheduler
 from linkedin.tasks.catchup import (
     CATCHUP_CAMPAIGN_NAME,
+    _should_skip,
     handle_catchup_scan,
     handle_send_catchup,
 )
 from linkedin.tasks.connect import handle_connect
 from linkedin.tasks.follow_up import (
-    CATCHUP_INTERVALS,
-    get_catchup_messages,
     handle_follow_up,
+)
+from linkedin.tasks.sequence import (
+    SEQUENCE_INTERVALS,
+    get_sequence_messages,
 )
 
 
@@ -39,10 +43,56 @@ def test_classify_event(text, expected):
     assert classify_event(text) == expected
 
 
+@pytest.mark.parametrize(
+    "text,expected",
+    [
+        ("Congrats on starting your new role at Wipro \u2013 Kao USA Inc.!", "Starting a New Position"),
+        ("Congrats on the promotion!", "Starting a New Position"),
+        ("Congrats on your 5 year anniversary at Tata Consultancy Services!", "Work Anniversary"),
+        ("Wishing you a very happy birthday!", "Happy Birthday"),
+        ("Happy belated birthday!", "Happy Belated Birthday"),
+    ],
+)
+def test_classify_card_text(text, expected):
+    """Card text as LinkedIn exposes it in the Message button's aria-label."""
+    assert classify_event(text) == expected
+
+
+@pytest.mark.parametrize(
+    "label,expected",
+    [
+        (
+            "Message Harish S: Wishing you a very happy birthday!",
+            ("Harish S", "Wishing you a very happy birthday!"),
+        ),
+        (
+            "Message Sathya Prasad Ramesh: Congrats on your 5 year anniversary at Tata Consultancy Services!",
+            ("Sathya Prasad Ramesh", "Congrats on your 5 year anniversary at Tata Consultancy Services!"),
+        ),
+        (
+            "Message Logeshwaran D: Congrats on starting your new role at Wipro \u2013 Kao USA Inc.!",
+            ("Logeshwaran D", "Congrats on starting your new role at Wipro \u2013 Kao USA Inc.!"),
+        ),
+        ("Message John Doe", ("", "")),
+        ("Open reactions menu", ("", "")),
+        ("", ("", "")),
+    ],
+)
+def test_parse_message_label(label, expected):
+    assert parse_message_label(label) == expected
+
+
 def test_birthday_sequence_has_seven_messages():
-    messages = get_catchup_messages("Happy Birthday")
-    assert len(messages) == len(CATCHUP_INTERVALS) == 7
+    campaign = SimpleNamespace(sequence_file="catchup_messages.md")
+    messages = get_sequence_messages(campaign, "Happy Birthday")
+    assert len(messages) == len(SEQUENCE_INTERVALS) == 7
     assert "birthday" in messages[0].lower()
+
+
+def test_unknown_event_has_no_sequence():
+    """An Education card must not fall back to the birthday copy."""
+    campaign = SimpleNamespace(sequence_file="catchup_messages.md")
+    assert get_sequence_messages(campaign, "Catch Up") == []
 
 
 def test_catchup_scan_runs_after_connect_window():
@@ -58,6 +108,44 @@ def test_catchup_scan_wraps_to_next_day():
     assert scheduler.catchup_scan_delay_seconds(now=later) == pytest.approx(
         83400,  # next day 11:10 minus today 12:00
     )
+
+
+@pytest.mark.django_db
+def test_align_moves_scan_when_none_completed_today():
+    anchor = timezone.now().replace(hour=9, minute=0, second=0, microsecond=0)
+    scheduler.set_connect_window_anchor(anchor)
+    pending = Task.objects.create(
+        task_type=Task.TaskType.CATCHUP_SCAN,
+        scheduled_at=anchor + timedelta(days=1),
+    )
+
+    updated = scheduler.align_pending_catchup_scans(now=anchor)
+
+    assert updated == 1
+    pending.refresh_from_db()
+    assert pending.scheduled_at == anchor + timedelta(hours=2, minutes=10)
+
+
+@pytest.mark.django_db
+def test_align_keeps_scan_when_one_completed_today():
+    anchor = timezone.now().replace(hour=9, minute=0, second=0, microsecond=0)
+    scheduler.set_connect_window_anchor(anchor)
+    Task.objects.create(
+        task_type=Task.TaskType.CATCHUP_SCAN,
+        status=Task.Status.COMPLETED,
+        scheduled_at=anchor,
+        completed_at=timezone.now(),
+    )
+    pending = Task.objects.create(
+        task_type=Task.TaskType.CATCHUP_SCAN,
+        scheduled_at=anchor + timedelta(days=1),
+    )
+
+    updated = scheduler.align_pending_catchup_scans(now=anchor + timedelta(hours=1))
+
+    assert updated == 0
+    pending.refresh_from_db()
+    assert pending.scheduled_at == anchor + timedelta(days=1)
 
 
 @pytest.mark.django_db
@@ -119,9 +207,9 @@ def test_send_creates_connected_deal_and_follow_up(fake_session):
         campaign__name=CATCHUP_CAMPAIGN_NAME,
     )
     assert deal.state == "Connected"
-    assert deal.profile_summary["event_type"] == "Happy Birthday"
-    assert deal.profile_summary["name"] == "Alice Smith"
-    assert deal.profile_summary["catchup_msg_index"] == 0
+    assert deal.profile_summary["seq_event_type"] == "Happy Birthday"
+    assert deal.profile_summary["seq_name"] == "Alice Smith"
+    assert deal.profile_summary["seq_msg_index"] == 0
 
     send.assert_called_once_with(fake_session, "Alice Smith", "Happy birthday!")
     assert ActionLog.objects.filter(
@@ -167,8 +255,40 @@ def test_send_skips_lead_with_existing_deal(fake_session):
     send.assert_not_called()
 
 
+@pytest.mark.django_db
+def test_skip_ignores_disqualified_connect_flag():
+    """``Lead.disqualified`` marks the connect path, not messageability."""
+    Lead.objects.create(
+        public_identifier="unreachable",
+        linkedin_url="https://www.linkedin.com/in/unreachable/",
+        disqualified=True,
+    )
+    assert _should_skip("unreachable") is False
+
+
+@pytest.mark.django_db
+def test_skip_blocks_lead_with_active_deal(fake_session):
+    lead = Lead.objects.create(
+        public_identifier="engaged",
+        linkedin_url="https://www.linkedin.com/in/engaged/",
+    )
+    Deal.objects.create(
+        lead=lead,
+        campaign=fake_session.campaign,
+        state="Connected",
+        profile_summary={},
+    )
+    assert _should_skip("engaged") is True
+
+
 def _catchup_deal(session, days_since_send=3):
-    campaign, _ = Campaign.objects.get_or_create(name=CATCHUP_CAMPAIGN_NAME)
+    campaign, _ = Campaign.objects.get_or_create(
+        name=CATCHUP_CAMPAIGN_NAME,
+        defaults={
+            "kind": Campaign.Kind.SEQUENCE,
+            "sequence_file": "catchup_messages.md",
+        },
+    )
     campaign.users.add(session.django_user)
     lead = Lead.objects.create(
         public_identifier="bob",
@@ -181,10 +301,10 @@ def _catchup_deal(session, days_since_send=3):
         campaign=campaign,
         state="Connected",
         profile_summary={
-            "event_type": "Happy Birthday",
-            "name": "Bob Jones",
-            "catchup_sent_at": sent_at.isoformat(),
-            "catchup_msg_index": 0,
+            "seq_event_type": "Happy Birthday",
+            "seq_name": "Bob Jones",
+            "seq_started_at": sent_at.isoformat(),
+            "seq_msg_index": 0,
         },
     )
     session.campaign = campaign
@@ -209,7 +329,7 @@ def test_follow_up_sends_first_nudge_when_due(fake_session):
     assert send.called
     assert "birthday" in send.call_args.args[2].lower()
     deal.refresh_from_db()
-    assert deal.profile_summary["catchup_msg_index"] == 1
+    assert deal.profile_summary["seq_msg_index"] == 1
     assert Task.objects.filter(
         task_type=Task.TaskType.FOLLOW_UP,
         payload__public_id="bob",
@@ -239,7 +359,13 @@ def test_follow_up_stops_when_lead_replies(fake_session):
 
 @pytest.mark.django_db
 def test_legacy_deal_without_sent_marker_continues_sequence(fake_session):
-    campaign, _ = Campaign.objects.get_or_create(name=CATCHUP_CAMPAIGN_NAME)
+    campaign, _ = Campaign.objects.get_or_create(
+        name=CATCHUP_CAMPAIGN_NAME,
+        defaults={
+            "kind": Campaign.Kind.SEQUENCE,
+            "sequence_file": "catchup_messages.md",
+        },
+    )
     campaign.users.add(fake_session.django_user)
     lead = Lead.objects.create(
         public_identifier="carol",
@@ -250,7 +376,7 @@ def test_legacy_deal_without_sent_marker_continues_sequence(fake_session):
         lead=lead,
         campaign=campaign,
         state="Connected",
-        profile_summary={"event_type": "Happy Birthday", "name": "Carol Jones"},
+        profile_summary={"seq_event_type": "Happy Birthday", "seq_name": "Carol Jones"},
         creation_date=timezone.now() - timedelta(days=3),
     )
     fake_session.campaign = campaign
@@ -268,12 +394,15 @@ def test_legacy_deal_without_sent_marker_continues_sequence(fake_session):
 
     assert send.called
     deal.refresh_from_db()
-    assert deal.profile_summary["catchup_msg_index"] == 1
-    assert "catchup_sent_at" in deal.profile_summary
+    assert deal.profile_summary["seq_msg_index"] == 1
+    assert "seq_started_at" in deal.profile_summary
 
 @pytest.mark.django_db
 def test_drop_catchup_connect_tasks_only_removes_catchup():
-    catchup, _ = Campaign.objects.get_or_create(name=CATCHUP_CAMPAIGN_NAME)
+    catchup, _ = Campaign.objects.get_or_create(
+        name=CATCHUP_CAMPAIGN_NAME,
+        defaults={"kind": Campaign.Kind.SEQUENCE},
+    )
     regular, _ = Campaign.objects.get_or_create(name="Regular Campaign")
     catchup_task = Task.objects.create(
         task_type=Task.TaskType.CONNECT,
@@ -286,7 +415,7 @@ def test_drop_catchup_connect_tasks_only_removes_catchup():
         scheduled_at=timezone.now(),
     )
 
-    deleted = scheduler.drop_catchup_connect_tasks([catchup, regular])
+    deleted = scheduler.drop_sequence_connect_tasks([catchup, regular])
 
     assert deleted == 1
     assert not Task.objects.filter(pk=catchup_task.pk).exists()
@@ -305,3 +434,22 @@ def test_connect_skips_campaign_without_qualifier(fake_session):
     )
 
     handle_connect(task, fake_session, {})  # must not raise AttributeError
+
+
+@pytest.mark.django_db
+def test_reconcile_reseeds_a_lost_catchup_send(fake_session):
+    """A PENDING draft whose send task failed must not sit there forever."""
+    draft = DraftedCatchUp.objects.create(
+        profile_url="https://www.linkedin.com/in/orphan/",
+        name="Orphan Olly",
+        event_type="Happy Birthday",
+        draft_text="Happy birthday!",
+    )
+
+    scheduler.reconcile(fake_session)
+
+    assert Task.objects.filter(
+        task_type=Task.TaskType.SEND_CATCHUP,
+        status=Task.Status.PENDING,
+        payload__draft_id=draft.pk,
+    ).exists()

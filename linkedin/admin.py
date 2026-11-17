@@ -19,7 +19,8 @@ class SiteConfigAdmin(admin.ModelAdmin):
 
 @admin.register(Campaign)
 class CampaignAdmin(admin.ModelAdmin):
-    list_display = ("name", "booking_link")
+    list_display = ("name", "kind", "send_window", "daily_message_limit", "sequence_file", "booking_link")
+    list_filter = ("kind", "send_window")
     filter_horizontal = ("users",)
 
 

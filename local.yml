@@ -7,7 +7,7 @@ services:
       dockerfile: ./compose/linkedin/Dockerfile
       args:
         - BUILD_ENV=local
-    restart: unless-stopped
+    restart: on-failure
     stdin_open: true
     tty: true
     environment:

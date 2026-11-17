@@ -35,13 +35,18 @@ from django.utils import timezone
 
 from linkedin.conf import (
     CAMPAIGN_CONFIG,
+    CATCHUP_MAX_ATTEMPTS,
     CATCHUP_SCAN_DELAY_SECONDS,
+    CATCHUP_SEND_MIN_INTERVAL_SECONDS,
     CONNECT_WINDOW_HOURS,
     CONNECT_WINDOW_JITTER,
     CONNECT_WINDOW_MIN_INTERVAL_SECONDS,
+    MESSAGE_MIN_INTERVAL_SECONDS,
+    MESSAGE_WINDOW_HOURS,
+    MESSAGE_WINDOW_START_HOURS,
 )
 from linkedin.enums import ProfileState
-from linkedin.models import Task
+from linkedin.models import Campaign, DraftedCatchUp, Task
 
 logger = logging.getLogger(__name__)
 
@@ -128,6 +133,16 @@ def enqueue_follow_up(
     )
 
 
+def enqueue_send_intro(campaign_id: int, delay_seconds: float = 10) -> None:
+    """Enqueue the first-message pump for a sequence campaign (deduplicated)."""
+    _insert_task(
+        task_type=Task.TaskType.SEND_INTRO,
+        payload={"campaign_id": campaign_id},
+        delay_seconds=delay_seconds,
+        dedup_keys=["campaign_id"],
+    )
+
+
 def enqueue_catchup_scan(delay_seconds: float = 0) -> None:
     """Enqueue the daily Catch Up scan (deduplicated)."""
     _insert_task(
@@ -169,6 +184,28 @@ def set_connect_window_anchor(
     return _connect_window_anchor
 
 
+def open_connect_window(
+    profile,
+    when: datetime.datetime | None = None,
+) -> bool:
+    """Open the daily connect window, persisting its anchor on *profile*.
+
+    Returns True when this process opened a fresh window; False when the
+    stored anchor is from the same UTC day, in which case the process reuses
+    it and a restart never opens a second connect batch that day.
+    """
+    now = when or timezone.now()
+    stored = profile.connect_window_anchor
+    if stored is not None and timezone.localdate(stored) == timezone.localdate(now):
+        set_connect_window_anchor(stored)
+        return False
+
+    profile.connect_window_anchor = now
+    profile.save(update_fields=["connect_window_anchor"])
+    set_connect_window_anchor(now)
+    return True
+
+
 def _anchor(now: datetime.datetime) -> datetime.datetime:
     return _connect_window_anchor or set_connect_window_anchor(now)
 
@@ -201,11 +238,73 @@ def seconds_until_connect_window(
     return _seconds_until_next_window(now, anchor)
 
 
+def _message_window_start(anchor: datetime.datetime) -> datetime.datetime:
+    return anchor + timedelta(hours=MESSAGE_WINDOW_START_HOURS)
+
+
+def _message_window_end(anchor: datetime.datetime) -> datetime.datetime:
+    return _message_window_start(anchor) + timedelta(hours=MESSAGE_WINDOW_HOURS)
+
+
+def _next_message_window_start(now, anchor):
+    start = _message_window_start(anchor)
+    while start <= now:
+        start += timedelta(days=1)
+    return start
+
+
+def seconds_until_message_window(now=None) -> float:
+    """Seconds until the batched message window; 0 while it is open."""
+    now = now or timezone.now()
+    anchor = _anchor(now)
+    start = _message_window_start(anchor)
+    end = _message_window_end(anchor)
+    if now < start:
+        return (start - now).total_seconds()
+    if now < end:
+        return 0.0
+    return (_next_message_window_start(now, anchor) - now).total_seconds()
+
+
+def message_window_closed_for_today(now=None) -> bool:
+    """True once this process's message hour has ended.
+
+    ``seconds_until_message_window()`` returns a positive wait both when the
+    window is still ahead today and when it is already over; this tells the two
+    apart so a due follow-up can be sent today instead of slipping a day.
+    """
+    now = now or timezone.now()
+    return now >= _message_window_end(_anchor(now))
+
+
+def message_delay_seconds(remaining_quota, now=None) -> float:
+    """Spread the remaining batched quota over the message window."""
+    now = now or timezone.now()
+    anchor = _anchor(now)
+    start = _message_window_start(anchor)
+    end = _message_window_end(anchor)
+    if now < start:
+        return (start - now).total_seconds()
+    if remaining_quota <= 0 or now >= end:
+        return (_next_message_window_start(now, anchor) - now).total_seconds()
+    base = (end - now).total_seconds() / remaining_quota
+    base = max(base, MESSAGE_MIN_INTERVAL_SECONDS)
+    factor = 1 - random.uniform(0, CONNECT_WINDOW_JITTER)
+    return max(MESSAGE_MIN_INTERVAL_SECONDS, base * factor)
+
+
 def connect_delay_seconds(
     remaining_quota: int,
     now: datetime.datetime | None = None,
 ) -> float:
     """Evenly space the remaining quota over the rest of the window."""
+    return _spread_delay_seconds(remaining_quota, now)
+
+
+def _spread_delay_seconds(
+    remaining_quota: int,
+    now: datetime.datetime | None = None,
+) -> float:
     now = now or timezone.now()
     anchor = _anchor(now)
     end = _window_end(anchor)
@@ -248,11 +347,41 @@ def catchup_scan_delay_seconds(
     return (target - now).total_seconds()
 
 
+def catchup_send_interval_seconds(count, now=None) -> float:
+    """Spacing that fits *count* Catch Up sends before the message window."""
+    now = now or timezone.now()
+    anchor = _anchor(now)
+    deadline = _message_window_start(anchor) - timedelta(seconds=60)
+    available = max((deadline - now).total_seconds(), 0.0)
+    if count <= 0:
+        return 0.0
+    return max(CATCHUP_SEND_MIN_INTERVAL_SECONDS, available / count)
+
+
+def _catchup_scan_completed_today(now: datetime.datetime | None = None) -> bool:
+    """True when a Catch Up scan already completed on the current UTC day."""
+    now = now or timezone.now()
+    day_start = timezone.localtime(now).replace(
+        hour=0, minute=0, second=0, microsecond=0,
+    )
+    return Task.objects.filter(
+        task_type=Task.TaskType.CATCHUP_SCAN,
+        status=Task.Status.COMPLETED,
+        completed_at__gte=day_start,
+    ).exists()
+
+
 def align_pending_catchup_scans(
     now: datetime.datetime | None = None,
 ) -> int:
-    """Move a leftover scan task to this process's post-window slot."""
+    """Move a leftover scan task to this process's post-window slot.
+
+    Skipped when a scan already completed today: the daily catch-up pass
+    must not repeat just because the daemon was restarted.
+    """
     now = now or timezone.now()
+    if _catchup_scan_completed_today(now):
+        return 0
     target = now + timedelta(seconds=catchup_scan_delay_seconds(now))
     return Task.objects.filter(
         task_type=Task.TaskType.CATCHUP_SCAN,
@@ -280,6 +409,8 @@ def on_deal_state_entered(deal) -> None:
     if state == ProfileState.PENDING:
         backoff = deal.backoff_hours or CAMPAIGN_CONFIG["check_pending_recheck_after_hours"]
         enqueue_check_pending(campaign_id, public_id, backoff_hours=backoff)
+    elif state == ProfileState.READY_TO_MESSAGE:
+        enqueue_send_intro(campaign_id)
     elif state == ProfileState.CONNECTED:
         enqueue_follow_up(campaign_id, public_id)
     # Other states (QUALIFIED, READY_TO_CONNECT, COMPLETED, FAILED) have
@@ -300,17 +431,16 @@ def _recover_stale_running_tasks() -> int:
     return count
 
 
-def drop_catchup_connect_tasks(campaigns) -> int:
-    """Delete pending connect tasks for the Catch Up campaign.
+def drop_sequence_connect_tasks(campaigns) -> int:
+    """Delete pending connect tasks for sequence campaigns.
 
-    Catch Up skips qualification and connection requests entirely; a leftover
-    connect task would otherwise reach ``find_candidate()`` without a qualifier.
+    Sequence campaigns skip qualification and connection requests entirely;
+    a leftover connect task would otherwise reach ``find_candidate()``
+    without a qualifier.
     """
-    from linkedin.tasks.catchup import is_catchup_campaign
-
     deleted = 0
     for campaign in campaigns:
-        if not is_catchup_campaign(campaign):
+        if campaign.kind != Campaign.Kind.SEQUENCE:
             continue
         deleted += Task.objects.filter(
             task_type=Task.TaskType.CONNECT,
@@ -322,10 +452,8 @@ def drop_catchup_connect_tasks(campaigns) -> int:
 
 def _seed_connect_tasks(session) -> None:
     """Ensure every regular campaign has a pending connect task."""
-    from linkedin.tasks.catchup import is_catchup_campaign
-
     for campaign in session.campaigns:
-        if is_catchup_campaign(campaign):
+        if campaign.kind == Campaign.Kind.SEQUENCE:
             continue
         enqueue_connect(campaign.pk, delay_seconds=0)
 
@@ -333,12 +461,16 @@ def _seed_connect_tasks(session) -> None:
 def _seed_deal_tasks(session) -> None:
     """Ensure every active Deal has the task its state implies.
 
-    Iterates PENDING and CONNECTED deals once per campaign, letting
-    ``on_deal_state_entered`` decide what to enqueue (with dedup).
+    Iterates READY_TO_MESSAGE, PENDING, and CONNECTED deals once per
+    campaign, letting ``on_deal_state_entered`` decide what to enqueue.
     """
     from crm.models import Deal
 
-    active_states = (ProfileState.PENDING, ProfileState.CONNECTED)
+    active_states = (
+        ProfileState.READY_TO_MESSAGE,
+        ProfileState.PENDING,
+        ProfileState.CONNECTED,
+    )
     for campaign in session.campaigns:
         deals = Deal.objects.filter(
             state__in=active_states,
@@ -359,7 +491,34 @@ def _seed_catchup_scan() -> None:
         status=Task.Status.PENDING,
     ).exists():
         return
-    enqueue_catchup_scan(delay_seconds=catchup_scan_delay_seconds())
+
+    now = timezone.now()
+    delay = catchup_scan_delay_seconds(now)
+    if _catchup_scan_completed_today(now):
+        target = now + timedelta(seconds=delay)
+        if timezone.localdate(target) == timezone.localdate(now):
+            delay += 86400  # today's scan already ran; wait for tomorrow
+    enqueue_catchup_scan(delay_seconds=delay)
+
+
+def _seed_catchup_sends() -> None:
+    """Re-queue PENDING Catch Up drafts whose send task went missing.
+
+    A draft whose ``send_catchup`` task failed (auth error, crash) has no
+    successor, and the next scan only picks it up while LinkedIn still shows
+    the card. Reconcile re-creates the task so the draft is never orphaned.
+    """
+    from linkedin.conf import CATCHUP_ENABLED
+
+    if not CATCHUP_ENABLED:
+        return
+
+    drafts = DraftedCatchUp.objects.filter(
+        status=DraftedCatchUp.Status.PENDING,
+        attempts__lt=CATCHUP_MAX_ATTEMPTS,
+    )
+    for draft in drafts:
+        enqueue_send_catchup(draft.pk, delay_seconds=60)
 
 
 def reconcile(session) -> None:
@@ -373,6 +532,7 @@ def reconcile(session) -> None:
     _seed_connect_tasks(session)
     _seed_deal_tasks(session)
     _seed_catchup_scan()
+    _seed_catchup_sends()
 
     pending_count = Task.objects.pending().count()
     logger.info("Task queue reconciled: %d pending tasks", pending_count)

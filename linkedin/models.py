@@ -57,6 +57,14 @@ class SiteConfig(models.Model):
 
 
 class Campaign(models.Model):
+    class Kind(models.TextChoices):
+        DISCOVERY = "discovery", "Discovery"
+        SEQUENCE = "sequence", "Sequence"
+
+    class SendWindow(models.TextChoices):
+        ANY = "any", "Any time"
+        MESSAGE_HOUR = "message_hour", "Last hour"
+
     name = models.CharField(max_length=200, unique=True)
     users = models.ManyToManyField(User, blank=True, related_name="campaigns")
     product_docs = models.TextField(blank=True)
@@ -64,6 +72,12 @@ class Campaign(models.Model):
     booking_link = models.URLField(max_length=500, blank=True)
     seed_public_ids = models.JSONField(default=list, blank=True)
     model_blob = models.BinaryField(null=True, blank=True)
+    kind = models.CharField(max_length=20, choices=Kind.choices, default=Kind.DISCOVERY)
+    sequence_file = models.CharField(max_length=200, blank=True, default="")
+    daily_message_limit = models.PositiveIntegerField(null=True, blank=True)
+    send_window = models.CharField(
+        max_length=20, choices=SendWindow.choices, default=SendWindow.ANY,
+    )
 
     def __str__(self):
         return self.name
@@ -89,19 +103,27 @@ class LinkedInProfile(models.Model):
     linkedin_password = models.CharField(max_length=200)
     subscribe_newsletter = models.BooleanField(default=True)
     active = models.BooleanField(default=True)
-    connect_daily_limit = models.PositiveIntegerField(default=20)
-    connect_weekly_limit = models.PositiveIntegerField(default=100)
-    follow_up_daily_limit = models.PositiveIntegerField(default=25)
+    connect_daily_limit = models.PositiveIntegerField(default=25)
+    connect_weekly_limit = models.PositiveIntegerField(default=175)
+    follow_up_daily_limit = models.PositiveIntegerField(default=120)
     legal_accepted = models.BooleanField(default=False)
     cookie_data = models.JSONField(null=True, blank=True)
     newsletter_processed = models.BooleanField(default=False)
+    # Datetime this profile's daily connect window opened. Persisted so a
+    # daemon restart on the same UTC day reuses the window instead of
+    # opening a second connect batch.
+    connect_window_anchor = models.DateTimeField(null=True, blank=True)
 
     def __init__(self, *args, **kwargs):
         super().__init__(*args, **kwargs)
         self._exhausted: dict[str, date] = {}
 
-    def can_execute(self, action_type: str) -> bool:
-        """Check if the action is allowed under daily/weekly rate limits."""
+    def can_execute(self, action_type: str, campaign=None) -> bool:
+        """Check if the action is allowed under daily/weekly rate limits.
+
+        *campaign* adds an optional per-campaign daily cap
+        (``Campaign.daily_message_limit``) on top of the account-wide limit.
+        """
         # Reset exhaustion flag on a new day
         exhausted_date = self._exhausted.get(action_type)
         if exhausted_date is not None and exhausted_date != date.today():
@@ -122,16 +144,31 @@ class LinkedInProfile(models.Model):
             if weekly_limit is not None and self._weekly_count(action_type) >= weekly_limit:
                 return False
 
+        if campaign is not None and campaign.daily_message_limit is not None:
+            if self._campaign_daily_count(action_type, campaign) >= campaign.daily_message_limit:
+                return False
+
         return True
 
-    def remaining_quota(self, action_type: str) -> int:
+    def remaining_quota(self, action_type: str, campaign=None) -> int:
         """Remaining daily allowance for *action_type* (0 when exhausted)."""
         daily_field, _ = _RATE_LIMIT_FIELDS[action_type]
         self.refresh_from_db(fields=[daily_field])
         limit = getattr(self, daily_field)
         if limit is None:
-            return 10**9
-        return max(limit - self._daily_count(action_type), 0)
+            remaining = 10**9
+        else:
+            remaining = max(limit - self._daily_count(action_type), 0)
+        if campaign is not None and campaign.daily_message_limit is not None:
+            remaining = min(
+                remaining,
+                max(
+                    campaign.daily_message_limit
+                    - self._campaign_daily_count(action_type, campaign),
+                    0,
+                ),
+            )
+        return remaining
 
     def record_action(self, action_type: str, campaign: Campaign) -> None:
         """Persist a rate-limited action."""
@@ -148,6 +185,13 @@ class LinkedInProfile(models.Model):
         today_start = timezone.now().replace(hour=0, minute=0, second=0, microsecond=0)
         return ActionLog.objects.filter(
             linkedin_profile=self, action_type=action_type,
+            created_at__gte=today_start,
+        ).count()
+
+    def _campaign_daily_count(self, action_type: str, campaign) -> int:
+        today_start = timezone.now().replace(hour=0, minute=0, second=0, microsecond=0)
+        return ActionLog.objects.filter(
+            linkedin_profile=self, campaign=campaign, action_type=action_type,
             created_at__gte=today_start,
         ).count()
 
@@ -234,6 +278,7 @@ class Task(models.Model):
         CONNECT = "connect"
         CHECK_PENDING = "check_pending"
         FOLLOW_UP = "follow_up"
+        SEND_INTRO = "send_intro"
         CATCHUP_SCAN = "catchup_scan"
         SEND_CATCHUP = "send_catchup"
 

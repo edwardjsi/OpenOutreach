@@ -17,6 +17,7 @@ from linkedin.conf import (
     ACTIVE_START_HOUR,
     ACTIVE_TIMEZONE,
     CAMPAIGN_CONFIG,
+    DAEMON_MAX_RUNTIME_HOURS,
     ENABLE_ACTIVE_HOURS,
     REST_DAYS,
 )
@@ -28,11 +29,12 @@ from linkedin.tasks.catchup import (
     get_catchup_campaign,
     handle_catchup_scan,
     handle_send_catchup,
-    is_catchup_campaign,
 )
 from linkedin.tasks.check_pending import handle_check_pending
 from linkedin.tasks.connect import handle_connect
 from linkedin.tasks.follow_up import handle_follow_up
+from linkedin.tasks.intro import handle_send_intro
+from linkedin.tasks.sequence import is_sequence_campaign
 
 logger = logging.getLogger(__name__)
 
@@ -40,6 +42,7 @@ _HANDLERS = {
     Task.TaskType.CONNECT: handle_connect,
     Task.TaskType.CHECK_PENDING: handle_check_pending,
     Task.TaskType.FOLLOW_UP: handle_follow_up,
+    Task.TaskType.SEND_INTRO: handle_send_intro,
     Task.TaskType.CATCHUP_SCAN: handle_catchup_scan,
     Task.TaskType.SEND_CATCHUP: handle_send_catchup,
 }
@@ -141,6 +144,33 @@ def sleep_with_heartbeat(seconds: float, heartbeat: Heartbeat, context: str) -> 
         heartbeat.maybe_log(context)
 
 
+# ── Runtime limit ────────────────────────────────────────────────────
+
+
+class RuntimeLimit:
+    """Wall-clock budget for one daemon process, anchored to ``run_daemon``.
+
+    The loop refuses to claim a task once the budget is spent, and every
+    idle sleep is clamped to what is left, so the process cannot overshoot
+    by waiting. ``hours=None`` means run until interrupted.
+    """
+
+    def __init__(self, hours: float | None, clock=time.monotonic):
+        self._clock = clock
+        self._deadline = None if hours is None else clock() + hours * 3600
+
+    def remaining(self) -> float:
+        if self._deadline is None:
+            return float("inf")
+        return max(self._deadline - self._clock(), 0.0)
+
+    def expired(self) -> bool:
+        return self.remaining() <= 0.0
+
+    def clamp(self, seconds: float) -> float:
+        return max(min(seconds, self.remaining()), 0.0)
+
+
 # ── Human-rhythm pacing ──────────────────────────────────────────────
 
 
@@ -168,14 +198,22 @@ class _HumanRhythmBreak:
         """Start a fresh burst without taking a break. Use after idle gaps."""
         self._new_burst()
 
-    def maybe_break(self):
-        """Sleep a random break and start a new burst if the current one is done."""
+    def maybe_break(self, max_seconds: float | None = None):
+        """Sleep a random break and start a new burst if the current one is done.
+
+        ``max_seconds`` caps the break so it cannot overrun the daemon's
+        remaining runtime budget.
+        """
         if time.monotonic() - self._burst_start < self._burst_duration:
             return
         break_seconds = random.uniform(
             CAMPAIGN_CONFIG["break_min_seconds"],
             CAMPAIGN_CONFIG["break_max_seconds"],
         )
+        if max_seconds is not None:
+            break_seconds = min(break_seconds, max_seconds)
+        if break_seconds <= 0:
+            return
         logger.info("Taking a %dm break", int(break_seconds // 60))
         sleep_with_heartbeat(
             break_seconds,
@@ -191,7 +229,7 @@ def _build_qualifiers(campaigns, cfg):
 
     qualifiers: dict[int, BayesianQualifier] = {}
     for campaign in campaigns:
-        if is_catchup_campaign(campaign):
+        if is_sequence_campaign(campaign):
             continue
         q = BayesianQualifier(
             seed=42,
@@ -249,18 +287,20 @@ def run_daemon(session):
     from linkedin.tasks import scheduler
 
     cfg = CAMPAIGN_CONFIG
+    runtime = RuntimeLimit(DAEMON_MAX_RUNTIME_HOURS)
 
-    # Anchor today's connect window to this process start, and pull any
-    # pending connect tasks left over from a previous run forward.
-    scheduler.set_connect_window_anchor()
-    scheduler.align_pending_connects()
+    # Open today's connect window once per UTC day. A restart on the same
+    # day reuses the stored anchor (no second batch); only a fresh window
+    # pulls pending connects forward to this process start.
+    if scheduler.open_connect_window(session.linkedin_profile):
+        scheduler.align_pending_connects()
     scheduler.align_pending_catchup_scans()
 
     # Catch Up owns its own campaign; create it before qualifiers and task
     # seeding so it appears in the campaign list for logs and Admin.
     get_catchup_campaign(session)
     session.campaigns = list(Campaign.objects.filter(users=session.django_user))
-    scheduler.drop_catchup_connect_tasks(session.campaigns)
+    scheduler.drop_sequence_connect_tasks(session.campaigns)
 
     qualifiers = _build_qualifiers(session.campaigns, cfg)
 
@@ -274,6 +314,11 @@ def run_daemon(session):
         + " — %d campaigns, task queue worker",
         len(campaigns),
     )
+    if DAEMON_MAX_RUNTIME_HOURS is not None:
+        logger.info(
+            colored("Runtime limit", "yellow") + " — daemon stops after %.1fh",
+            DAEMON_MAX_RUNTIME_HOURS,
+        )
 
     cloud_promo = _CloudPromoRotator(interval=60)
     heartbeat = Heartbeat()
@@ -282,12 +327,20 @@ def run_daemon(session):
     # Single-threaded: one task at a time, no concurrent enqueuing,
     # so sleeping until the next scheduled_at is safe.
     while True:
+        if runtime.expired():
+            logger.info(
+                colored("Runtime limit reached", "yellow", attrs=["bold"])
+                + " — stopping daemon",
+            )
+            return
+
         pause = seconds_until_active()
         if pause > 0:
             h, m = int(pause // 3600), int(pause % 3600 // 60)
             logger.info("Outside active hours — sleeping %dh%02dm", h, m)
             sleep_with_heartbeat(
-                pause, heartbeat, f"outside active hours, {h}h{m:02d}m left",
+                runtime.clamp(pause), heartbeat,
+                f"outside active hours, {h}h{m:02d}m left",
             )
             rhythm.reset()
             continue
@@ -303,14 +356,16 @@ def run_daemon(session):
             wait = Task.objects.seconds_to_next()
             if wait is None:
                 logger.info("Queue empty after reconcile — sleeping 1h")
-                sleep_with_heartbeat(3600, heartbeat, "queue empty")
+                sleep_with_heartbeat(
+                    runtime.clamp(3600), heartbeat, "queue empty",
+                )
                 rhythm.reset()
                 continue
             if wait > 0:
                 h, m = int(wait // 3600), int(wait % 3600 // 60)
                 logger.info("Next task in %dh%02dm — sleeping", h, m)
                 sleep_with_heartbeat(
-                    wait, heartbeat, f"next task in {h}h{m:02d}m",
+                    runtime.clamp(wait), heartbeat, f"next task in {h}h{m:02d}m",
                 )
                 rhythm.reset()
             continue
@@ -366,4 +421,4 @@ def run_daemon(session):
 
         task.mark_completed()
         cloud_promo.maybe_log()
-        rhythm.maybe_break()
+        rhythm.maybe_break(runtime.remaining())

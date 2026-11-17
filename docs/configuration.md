@@ -38,13 +38,22 @@ Django Admin or created during interactive onboarding.
 | `linkedin_password` | string | LinkedIn password. | (required) |
 | `active` | boolean | Enable/disable this account. | `true` |
 | `subscribe_newsletter` | boolean | Receive OpenOutreach updates. | `true` |
-| `connect_daily_limit` | integer | Max connection requests per day. | `20` |
-| `connect_weekly_limit` | integer | Max connection requests per week. | `100` |
-| `follow_up_daily_limit` | integer | Max follow-up messages per day. | `30` |
+| `connect_daily_limit` | integer | Max connection requests per day. | `25` |
+| `connect_weekly_limit` | integer | Max connection requests per week. | `175` |
+| `follow_up_daily_limit` | integer | Max follow-up messages per day. | `120` |
 | `legal_accepted` | boolean | Whether the user accepted the legal notice. | `false` |
 
 Rate limiting is enforced by `LinkedInProfile` methods (`can_execute()`, `record_action()`,
 `mark_exhausted()`) backed by the `ActionLog` model, surviving daemon restarts.
+
+`follow_up_daily_limit` is shared by every campaign. Give a busy discovery campaign its
+own `Campaign.daily_message_limit` so sequence nudges keep headroom: with the default of
+120, a discovery cap of 80 leaves 40 slots a day for Catch Up and follower steps. Without
+it, a large discovery backlog can spend the whole budget and push a due nudge to the next
+day.
+
+See [connect_daily_limit.md](connect_daily_limit.md) for the current per-account
+connect quota, its pacing across the daily window, and how to change it.
 
 ### GDPR Location Detection
 
@@ -81,17 +90,45 @@ Timing and ML defaults are hardcoded in `linkedin/conf.py`. These are not user-c
 
 Connect pacing is controlled by module-level constants (not `CAMPAIGN_CONFIG`):
 `CONNECT_WINDOW_HOURS` (2), `CONNECT_WINDOW_JITTER` (0.15), and
-`CONNECT_WINDOW_MIN_INTERVAL_SECONDS` (60). The window is anchored to daemon
-start; the daily quota comes from `LinkedInProfile.connect_daily_limit`. The
-remaining quota is spread evenly across the rest of the window, and the next
-batch opens at the same anchor time the following day.
+`CONNECT_WINDOW_MIN_INTERVAL_SECONDS` (60). The window is anchored once per
+UTC day and stored in `LinkedInProfile.connect_window_anchor`; a daemon start
+later that day reuses the stored anchor instead of opening a second batch.
+`handle_connect` also reschedules when the window is closed. The daily quota
+comes from `LinkedInProfile.connect_daily_limit`. The remaining quota is
+spread evenly across the rest of the window, and the next batch opens at the
+same anchor time the following day.
+
+Daemon lifetime is controlled by `DAEMON_MAX_RUNTIME_HOURS` (4.2). It uses the
+same start anchor as the connect window: once the budget is spent the loop
+claims no new task and exits, and idle sleeps are clamped to the remaining
+time. Set it to `None` to run until stopped. The schedule is:
+
+- **0:00–2:00** — connects (`connect_daily_limit`, default 25, spread across
+  `CONNECT_WINDOW_HOURS`).
+- **2:00–3:00** — Catch Up: the scan fires at 2:10, then every captured draft
+  is spread so the batch finishes before 3:00.
+- **3:00–4:00** — batched sequence campaigns (`Campaign.send_window =
+  message_hour`), e.g. the follower nudge campaign at its
+  `daily_message_limit` (default 30).
+- **4:00–4:12** — buffer for the last in-flight send.
 
 Catch Up automation constants:
 
 - `CATCHUP_ENABLED` (`True`) — master switch.
 - `CATCHUP_SCAN_DELAY_SECONDS` (`600`) — delay after the connect window closes before the daily scan.
-- `CATCHUP_SEND_MIN_DELAY_SECONDS` / `CATCHUP_SEND_MAX_DELAY_SECONDS` (`300` / `600`) — spacing between queued catch-up sends.
+- `CATCHUP_SEND_MIN_INTERVAL_SECONDS` (`60`) — floor when the scan spreads its batch before 3:00.
 - `CATCHUP_MAX_ATTEMPTS` (`3`) — send attempts before a draft is marked failed.
+
+Message-hour constants:
+
+- `MESSAGE_WINDOW_START_HOURS` (`3`) — hours after the connect-window anchor.
+- `MESSAGE_WINDOW_HOURS` (`1`) — length of the dedicated message window.
+- `MESSAGE_MIN_INTERVAL_SECONDS` (`60`) — floor when spreading a batch.
+
+The scan runs at most once per UTC day (the same day boundary as the connect
+quota). `scheduler.align_pending_catchup_scans()` leaves the pending scan
+alone when one already completed today, so restarting the daemon does not
+trigger a second pass.
 
 Catch Up messages and the deterministic follow-up sequences live in `catchup_messages.md` at the project root.
 

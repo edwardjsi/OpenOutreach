@@ -1,5 +1,5 @@
 .DEFAULT_GOAL := help
-.PHONY: help logs test docker-test stop build up up-view install setup run admin view
+.PHONY: help logs test docker-test stop build up up-view install setup run admin worklog view
 
 help:
 	@perl -nle'print $& if m{^[a-zA-Z_-]+:.*?## .*$$}' $(MAKEFILE_LIST) | sort | awk 'BEGIN {FS = ":.*?## "}; {printf "\033[36m%-25s\033[0m %s\n", $$1, $$2}'
@@ -18,6 +18,9 @@ run: ## run the daemon
 
 test: ## run the test suite
 	.venv/bin/pytest
+
+worklog: ## write docs/<YYYY-MM-DD>-work-log.md for today (git churn + automation activity)
+	.venv/bin/python manage.py worklog
 
 admin: ## start the Django Admin web server
 	@echo ""

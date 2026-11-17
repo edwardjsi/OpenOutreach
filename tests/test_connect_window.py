@@ -80,3 +80,27 @@ def test_align_pulls_pending_connects_to_window_start():
     done.refresh_from_db()
     assert pending.scheduled_at == anchor
     assert done.scheduled_at == anchor + timedelta(days=1)
+
+
+@pytest.mark.django_db
+def test_same_day_restart_reuses_the_anchor(fake_session):
+    profile = fake_session.linkedin_profile
+    morning = timezone.now().replace(hour=8, minute=0, second=0, microsecond=0)
+
+    assert scheduler.open_connect_window(profile, when=morning) is True
+    assert profile.connect_window_anchor == morning
+
+    later = morning + timedelta(hours=5)
+    assert scheduler.open_connect_window(profile, when=later) is False
+    assert scheduler._connect_window_anchor == morning
+
+
+@pytest.mark.django_db
+def test_next_day_restart_opens_a_new_window(fake_session):
+    profile = fake_session.linkedin_profile
+    morning = timezone.now().replace(hour=8, minute=0, second=0, microsecond=0)
+    scheduler.open_connect_window(profile, when=morning)
+
+    next_day = morning + timedelta(days=1)
+    assert scheduler.open_connect_window(profile, when=next_day) is True
+    assert profile.connect_window_anchor == next_day

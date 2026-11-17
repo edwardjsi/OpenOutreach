@@ -76,9 +76,9 @@ The connect window is anchored to daemon start: `scheduler.set_connect_window_an
 - On acceptance → enqueues `follow_up` task.
 
 ### `catchup.py` — handle_catchup_scan / handle_send_catchup
-- Once a day, just after the connect window: `scan_catchup_cards()` from `actions/catchup.py` reads every pre-filled Catch Up message, classifies the event, and stores a `DraftedCatchUp` row.
+- Once a day, just after the connect window: `scan_catchup_cards()` from `actions/catchup.py` reads every Catch Up card's `Message` `aria-label` (`Message <Name>: <text>`) and its `/in/` link, classifies the event, and stores a `DraftedCatchUp` row. It never opens the compose dialog.
 - Queues one `send_catchup` per new draft, spaced 5–10 minutes apart (jittered).
-- `handle_send_catchup` sends through the LinkedIn overlay, creates a CONNECTED Deal in the "Catch Up" campaign, records the follow-up action, and lets the state hook enqueue the first sequence message.
+- `handle_send_catchup` opens the card's dialog, waits for the server-driven "Send message" compose box to replace its loader, overwrites the prefill with the draft, sends, creates a CONNECTED Deal in the "Catch Up" campaign, records the follow-up action, and lets the state hook enqueue the first sequence message.
 - Skips leads with any non-FAILED Deal or `Lead.disqualified`; retries failed sends up to `CATCHUP_MAX_ATTEMPTS`.
 
 ### `follow_up.py` — handle_follow_up
@@ -126,7 +126,7 @@ Low-level, reusable browser actions composed by the task handlers:
 - **`conversations.py`** — `get_conversation()`: retrieves past messages with a LinkedIn profile via API scan with navigation fallback.
 - **`profile.py`** — `scrape_profile()`: calls Voyager API.
 - **`search.py`** — `visit_profile()`: navigates to profile + discovers/enriches nearby `/in/` URLs. `search_people()`: LinkedIn People search with pagination + discovery.
-- **`catchup.py`** — `scan_catchup_cards()`: reads the pre-filled messages from `/mynetwork/catch-up/`. `send_catchup_message()`: sends one through the overlay. `classify_event()`: maps message text to a follow-up sequence.
+- **`catchup.py`** — `scan_catchup_cards()`: reads name, suggested text, and profile URL from `/mynetwork/catch-up/` cards without opening dialogs. `send_catchup_message()`: waits for the compose dialog, replaces the prefill, and sends. `classify_event()`: maps message text to a follow-up sequence.
 
 ## Database Operations (`linkedin/db/`)
 

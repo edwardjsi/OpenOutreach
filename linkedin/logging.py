@@ -75,8 +75,8 @@ class ColoredFormatter(logging.Formatter):
 # ── Public API ──────────────────────────────────────────────────────
 
 SILENCED_LOGGERS = (
-    "urllib3", "httpx", "pydantic_ai", "openai", "playwright",
-    "httpcore", "fastembed", "huggingface_hub", "filelock", "asyncio",
+    "urllib3", "httpx", "httpx2", "pydantic_ai", "openai", "playwright",
+    "httpcore", "httpcore2", "fastembed", "huggingface_hub", "filelock", "asyncio",
 )
 
 

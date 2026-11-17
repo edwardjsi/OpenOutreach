@@ -50,8 +50,8 @@ def handle_connect(task, session, qualifiers):
     campaign = session.campaign
     campaign_id = campaign.pk
 
-    # Catch Up deals are messaged directly and have no qualification model.
-    # Any connect task left over for that campaign is stale; finish it quietly.
+    # Sequence campaigns (Catch Up, follower nudges) are messaged directly and
+    # have no qualification model. A leftover connect task is stale; finish it.
     if qualifiers.get(campaign.pk) is None:
         logger.warning(
             "[%s] connect skipped: campaign has no qualifier", campaign,
@@ -66,9 +66,19 @@ def handle_connect(task, session, qualifiers):
         )
         enqueue_connect(campaign_id, delay_seconds=connect_delay_seconds(remaining))
 
-    # --- Rate limit check ---
+    # --- Rate limit / daily window check ---
+    remaining = session.linkedin_profile.remaining_quota(
+        ActionLog.ActionType.CONNECT,
+    )
     if not session.linkedin_profile.can_execute(ActionLog.ActionType.CONNECT):
-        enqueue_connect(campaign_id, delay_seconds=seconds_until_connect_window())
+        enqueue_connect(campaign_id, delay_seconds=connect_delay_seconds(remaining))
+        return
+
+    # The window is daily: never start a connect just because a task was
+    # seeded late (e.g. by reconcile after the window closed).
+    wait = seconds_until_connect_window()
+    if wait > 0:
+        enqueue_connect(campaign_id, delay_seconds=wait)
         return
 
     # --- Get candidate ---
@@ -135,4 +145,3 @@ def handle_connect(task, session, qualifiers):
         set_profile_state(session, public_id, ProfileState.FAILED.value)
 
     _reschedule()
-

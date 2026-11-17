@@ -38,9 +38,9 @@ HUMAN_TYPE_MAX_DELAY_MS = 200
 # ----------------------------------------------------------------------
 # Onboarding defaults (shown to user during interactive setup)
 # ----------------------------------------------------------------------
-DEFAULT_CONNECT_DAILY_LIMIT = 20
-DEFAULT_CONNECT_WEEKLY_LIMIT = 100
-DEFAULT_FOLLOW_UP_DAILY_LIMIT = 25
+DEFAULT_CONNECT_DAILY_LIMIT = 25
+DEFAULT_CONNECT_WEEKLY_LIMIT = 175
+DEFAULT_FOLLOW_UP_DAILY_LIMIT = 120
 
 # ----------------------------------------------------------------------
 # Active-hours schedule (daemon pauses outside this window)
@@ -53,6 +53,16 @@ ACTIVE_TIMEZONE = system_timezone()
 REST_DAYS = (5, 6)      # 0=Mon … 6=Sun; default Sat+Sun off
 
 # ----------------------------------------------------------------------
+# Daemon lifetime
+# One daemon process stops this many hours after `run_daemon` starts
+# (the same anchor as the connect window). Schedule:
+#   0–2h connects, 2–3h Catch Up, 3–4h batched sequence campaigns,
+#   then a 12-minute buffer for the last in-flight send.
+# Set to None to run until interrupted.
+# ----------------------------------------------------------------------
+DAEMON_MAX_RUNTIME_HOURS = 4.2
+
+# ----------------------------------------------------------------------
 # Campaign config (timing + ML defaults — hardcoded, no YAML)
 # ----------------------------------------------------------------------
 # The daily connect batch is anchored to daemon start (`make up` /
@@ -63,6 +73,13 @@ CONNECT_WINDOW_HOURS = 2
 CONNECT_WINDOW_JITTER = 0.15
 CONNECT_WINDOW_MIN_INTERVAL_SECONDS = 60
 
+# The dedicated message hour for batched sequence campaigns (Campaign.
+# send_window = message_hour). Starts MESSAGE_WINDOW_START_HOURS after the
+# connect-window anchor and runs for MESSAGE_WINDOW_HOURS.
+MESSAGE_WINDOW_START_HOURS = 3
+MESSAGE_WINDOW_HOURS = 1
+MESSAGE_MIN_INTERVAL_SECONDS = 60
+
 # ----------------------------------------------------------------------
 # Catch Up automation
 # Once a day, shortly after the connect window closes, the daemon scrapes
@@ -71,8 +88,7 @@ CONNECT_WINDOW_MIN_INTERVAL_SECONDS = 60
 # ----------------------------------------------------------------------
 CATCHUP_ENABLED = True
 CATCHUP_SCAN_DELAY_SECONDS = 600          # 10 min after the connect window
-CATCHUP_SEND_MIN_DELAY_SECONDS = 300      # 5 min between catch-up sends
-CATCHUP_SEND_MAX_DELAY_SECONDS = 600
+CATCHUP_SEND_MIN_INTERVAL_SECONDS = 60    # floor when spreading a batch
 CATCHUP_MAX_ATTEMPTS = 3
 
 CAMPAIGN_CONFIG = {

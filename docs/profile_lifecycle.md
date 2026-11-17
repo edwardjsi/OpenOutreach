@@ -186,12 +186,45 @@ interval is 72 hours if the agent doesn't specify one. Rate-limited to
 
 Catch Up bypasses discovery, qualification, and connection requests. Once a day,
 shortly after the connect window closes, the daemon scrapes
-`/mynetwork/catch-up/`, stores each pre-filled message as a `DraftedCatchUp`,
-and sends it through the LinkedIn overlay. Each successful send creates a
+`/mynetwork/catch-up/`, stores each card's suggested message as a `DraftedCatchUp`,
+and sends it through the Catch Up dialog. Each successful send creates a
 CONNECTED Deal in the "Catch Up" campaign and starts the deterministic sequence
 in `catchup_messages.md` (Day 0, 2, 6, 13, 20, 29, 44). An inbound reply ends
 the sequence; an exhausted sequence marks the Deal COMPLETED with the
 `unresponsive` outcome.
 
-Leads with any non-FAILED Deal or `Lead.disqualified` are skipped, so Catch Up
-never double-messages an active pipeline entry.
+Leads with any non-FAILED Deal are skipped, so Catch Up
+never double-messages an active pipeline entry. `Lead.disqualified` is set by
+the connect path (no Connect button) and does not block Catch Up messages.
+
+## Sequence Campaigns
+
+`Campaign.kind = sequence` is the alternative to the discovery pipeline.
+Recipients are imported directly (a pasted list, a file of `Name, URL` lines,
+or a followers-page scan) and messaged without search, qualification, or
+connection requests.
+
+```
+READY_TO_MESSAGE → send_intro → CONNECTED → deterministic sequence → COMPLETED
+```
+
+- **Import**: `manage.py add_followers --campaign "Follower Nudge"` reads
+  stdin, `--file`, or `--scan`; it creates url-only Leads and
+  READY_TO_MESSAGE Deals. Contacts with a non-FAILED Deal in another campaign
+  are skipped (`--include-engaged` overrides).
+- **Intro pump**: one deduplicated `send_intro` task per campaign sends message
+  0 from `Campaign.sequence_file`, records a follow-up action, and moves the
+  Deal to CONNECTED. It paces itself with `message_delay_seconds()` — the
+  campaign's `daily_message_limit` (default 30) spread over the 3–4h message
+  window. `send_window=message_hour` also holds later nudges until that window
+  opens.
+- **Sequence**: `linkedin/tasks/sequence.py` sends the remaining markdown
+  messages at `SEQUENCE_INTERVALS = [0, 2, 6, 13, 20, 29, 44]` days. Any
+  inbound reply ends the sequence (COMPLETED); an exhausted sequence ends as
+  `unresponsive`.
+- **Failure**: an intro that cannot be sent is retried in the next pacing slot
+  and marked FAILED after 3 attempts (typically a profile that is not
+  messageable from this account).
+
+Catch Up is the first sequence campaign; its first message comes from the
+suggested Catch Up message, then the same engine takes over.

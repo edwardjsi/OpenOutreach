@@ -10,6 +10,7 @@ logger = logging.getLogger(__name__)
 _STATE_LOG_STYLE = {
     ProfileState.QUALIFIED: ("QUALIFIED", "green", []),
     ProfileState.READY_TO_CONNECT: ("READY_TO_CONNECT", "yellow", ["bold"]),
+    ProfileState.READY_TO_MESSAGE: ("READY_TO_MESSAGE", "yellow", ["bold"]),
     ProfileState.PENDING: ("PENDING", "cyan", []),
     ProfileState.CONNECTED: ("CONNECTED", "green", ["bold"]),
     ProfileState.COMPLETED: ("COMPLETED", "green", ["bold"]),
@@ -41,6 +42,19 @@ def _deal_to_profile_dict(deal) -> dict:
         "reason": deal.reason,
     }
     return base
+
+
+def deal_to_send_profile(deal) -> dict:
+    """Minimal profile dict for ``send_raw_message`` and its fallbacks.
+
+    All send strategies navigate by URN, so no human-readable name is
+    required.
+    """
+    lead = deal.lead
+    return {
+        "public_identifier": lead.public_identifier,
+        "urn": lead.urn or "",
+    }
 
 
 def _deals_at_state(session, state: ProfileState) -> list:
