@@ -22,3 +22,7 @@ class ReachedConnectionLimit(Exception):
     """ Weekly connection limit reached. """
     pass
 
+
+class SequenceTemplateError(Exception):
+    """Sequence copy still contains an unresolved placeholder."""
+    pass

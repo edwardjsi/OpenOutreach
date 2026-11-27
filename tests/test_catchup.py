@@ -89,10 +89,13 @@ def test_birthday_sequence_has_seven_messages():
     assert "birthday" in messages[0].lower()
 
 
-def test_unknown_event_has_no_sequence():
-    """An Education card must not fall back to the birthday copy."""
+def test_unknown_event_uses_the_generic_section():
+    """An unnamed card type must not fall back to the birthday copy."""
     campaign = SimpleNamespace(sequence_file="catchup_messages.md")
-    assert get_sequence_messages(campaign, "Catch Up") == []
+    messages = get_sequence_messages(campaign, "Catch Up Event")
+    assert messages
+    assert "birthday" not in messages[0].lower()
+    assert "self-assessment" in messages[0].lower()
 
 
 def test_catchup_scan_runs_after_connect_window():
@@ -327,7 +330,7 @@ def test_follow_up_sends_first_nudge_when_due(fake_session):
         handle_follow_up(task, fake_session, {})
 
     assert send.called
-    assert "birthday" in send.call_args.args[2].lower()
+    assert "self-assessment" in send.call_args.args[2].lower()
     deal.refresh_from_db()
     assert deal.profile_summary["seq_msg_index"] == 1
     assert Task.objects.filter(
@@ -355,7 +358,13 @@ def test_follow_up_stops_when_lead_replies(fake_session):
 
     send.assert_not_called()
     deal.refresh_from_db()
-    assert deal.state == "Completed"
+    assert deal.state == "Connected"
+    assert deal.profile_summary["seq_handoff_at"]
+    assert Task.objects.filter(
+        task_type=Task.TaskType.FOLLOW_UP,
+        payload__public_id="bob",
+        status=Task.Status.PENDING,
+    ).exists()
 
 @pytest.mark.django_db
 def test_legacy_deal_without_sent_marker_continues_sequence(fake_session):

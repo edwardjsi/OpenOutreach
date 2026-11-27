@@ -26,6 +26,7 @@ from datetime import datetime, timedelta
 
 from django.utils import timezone
 
+from linkedin.exceptions import SequenceTemplateError
 from linkedin.models import ActionLog, Campaign
 
 logger = logging.getLogger(__name__)
@@ -42,6 +43,9 @@ MIN_STEP_GAP_SECONDS = min(
 ) * 24 * 3600
 
 _QUOTED = re.compile(r'^>\s*"(.*?)"', re.MULTILINE)
+
+_GENERIC_HEADINGS = {"catch up", "general", "default"}
+_LEFTOVER_PLACEHOLDER = re.compile(r"\[[^\]]*\]")
 
 
 def is_sequence_campaign(campaign) -> bool:
@@ -70,28 +74,47 @@ def get_sequence_messages(campaign, event_type: str = "") -> list[str]:
     target = sections[1] if len(sections) > 1 else content
 
     if event_type:
+        generic = None
         for section in sections[1:]:
             heading = section.split("\n", 1)[0].strip().lower()
+            if heading in _GENERIC_HEADINGS:
+                generic = section
+                continue
             if event_type.lower() in heading or heading in event_type.lower():
                 target = section
                 break
         else:
+            if generic is None:
+                logger.warning(
+                    "No sequence section for event type %r in %s",
+                    event_type, filename,
+                )
+                return []
             logger.warning(
-                "No sequence section for event type %r in %s",
+                "No sequence section for event type %r in %s — using the generic section",
                 event_type, filename,
             )
-            return []
+            target = generic
 
     return [block.strip() for block in _QUOTED.findall(target) if block.strip()]
 
 
 def render_message(message: str, *, name: str = "", link: str = "") -> str:
-    """Substitute ``[Name]`` / ``[Link]``; return "" when a link is missing."""
+    """Substitute ``[Name]`` / ``[Link]``; return "" when a link is missing.
+
+    Sending copy that still contains ``[insert ...]`` to a real lead is worse
+    than failing the task, so an unresolved placeholder raises.
+    """
     rendered = message.replace("[Name]", name.strip() or "there")
     if "[Link]" in rendered:
         if not link.strip():
             return ""
         rendered = rendered.replace("[Link]", link.strip())
+    leftover = _LEFTOVER_PLACEHOLDER.search(rendered)
+    if leftover:
+        raise SequenceTemplateError(
+            f"unresolved placeholder {leftover.group(0)!r} in sequence message: {message!r}"
+        )
     return rendered
 
 
@@ -112,6 +135,32 @@ def _load_messages(deal) -> list:
         ChatMessage.objects.filter(content_type=ct, object_id=deal.lead_id)
         .order_by("creation_date")
     )
+
+
+HANDOFF_KEY = "seq_handoff_at"
+
+
+def is_handed_off(deal) -> bool:
+    """True once a lead reply has moved the thread to the LLM agent."""
+    return bool((deal.profile_summary or {}).get(HANDOFF_KEY))
+
+
+def hand_off_to_agent(deal, *, delay_seconds: float = 0) -> None:
+    """Freeze the deterministic sequence and queue one agent turn.
+
+    The agent answers the lead's message and makes the ask. `seq_handoff_at`
+    stops future sequence steps from firing and routes ``handle_follow_up``
+    away from this module.
+    """
+    from linkedin.tasks.scheduler import enqueue_follow_up
+
+    summary = dict(deal.profile_summary or {})
+    summary[HANDOFF_KEY] = timezone.now().isoformat()
+    deal.profile_summary = summary
+    deal.save(update_fields=["profile_summary"])
+    public_id = deal.lead.public_identifier
+    enqueue_follow_up(deal.campaign_id, public_id, delay_seconds=delay_seconds)
+    logger.info("%s replied to a sequence — handed off to the follow-up agent", public_id)
 
 
 def _delay_to_next_step(started: datetime, index: int) -> float:
@@ -214,10 +263,10 @@ def handle_sequence_follow_up(task, session, deal) -> None:
         and message.creation_date > started
         for message in _load_messages(deal)
     ):
-        set_profile_state(
-            session, public_id, ProfileState.COMPLETED.value,
-            outcome=Outcome.UNKNOWN, reason="Replied to sequence",
-        )
+        # A reply means the lead is talking. Hand the thread to the LLM agent
+        # instead of closing it: the agent answers their message and makes the
+        # ask. Closing here threw away every warm reply the sequence produced.
+        hand_off_to_agent(deal)
         return
 
     messages = get_sequence_messages(campaign, event_type)

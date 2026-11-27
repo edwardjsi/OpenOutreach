@@ -14,7 +14,7 @@ from termcolor import colored
 
 from linkedin.db.deals import deal_to_send_profile
 from linkedin.models import ActionLog
-from linkedin.tasks.sequence import handle_sequence_follow_up, is_sequence_campaign
+from linkedin.tasks.sequence import handle_sequence_follow_up, is_handed_off, is_sequence_campaign
 
 logger = logging.getLogger(__name__)
 
@@ -78,7 +78,7 @@ def handle_follow_up(task, session, qualifiers):
         logger.warning("follow_up: no Deal for %s — skipping", public_id)
         return
 
-    if is_sequence_campaign(deal.campaign):
+    if is_sequence_campaign(deal.campaign) and not is_handed_off(deal):
         handle_sequence_follow_up(task, session, deal)
         return
 

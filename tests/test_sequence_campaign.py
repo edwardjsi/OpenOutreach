@@ -18,6 +18,7 @@ from linkedin.tasks.sequence import (
     handle_sequence_follow_up,
     render_message,
 )
+from linkedin.exceptions import SequenceTemplateError
 
 
 @pytest.fixture(autouse=True)
@@ -105,6 +106,11 @@ def test_render_message_substitutes_name_and_link():
 def test_render_message_uses_there_and_rejects_missing_link():
     assert render_message("Hey [Name]", name="") == "Hey there"
     assert render_message("See [Link]", name="Jane", link="") == ""
+
+
+def test_render_message_rejects_unresolved_placeholder():
+    with pytest.raises(SequenceTemplateError):
+        render_message("a gap in [insert common problem]", name="Jane")
 
 
 # ── Import ──
@@ -285,7 +291,7 @@ def test_sequence_follow_up_waits_until_due(sequence_campaign, fake_session):
 
 
 @pytest.mark.django_db
-def test_sequence_stops_on_reply(sequence_campaign, fake_session):
+def test_sequence_reply_hands_off_to_agent(sequence_campaign, fake_session):
     from chat.models import ChatMessage
     from django.contrib.contenttypes.models import ContentType
 
@@ -310,7 +316,13 @@ def test_sequence_stops_on_reply(sequence_campaign, fake_session):
 
     send.assert_not_called()
     deal.refresh_from_db()
-    assert deal.state == ProfileState.COMPLETED
+    assert deal.state == ProfileState.CONNECTED
+    assert deal.profile_summary["seq_handoff_at"]
+    assert Task.objects.filter(
+        task_type=Task.TaskType.FOLLOW_UP,
+        payload__public_id="jane-doe",
+        status=Task.Status.PENDING,
+    ).exists()
 
 
 @pytest.mark.django_db
@@ -332,6 +344,64 @@ def test_unknown_event_type_closes_without_nudges(sequence_campaign, fake_sessio
     deal.refresh_from_db()
     assert deal.state == ProfileState.COMPLETED
     assert deal.reason == "No sequence for event type"
+
+
+@pytest.mark.django_db
+def test_unknown_event_type_falls_back_to_the_generic_section():
+    campaign = Campaign.objects.create(
+        name="Catch Up",
+        kind=Campaign.Kind.SEQUENCE,
+        sequence_file="catchup_messages.md",
+    )
+    messages = get_sequence_messages(campaign, "Catch Up Event")
+    assert messages
+    assert messages[0].startswith("Hey [Name], quick context")
+
+
+@pytest.mark.django_db
+def test_handed_off_thread_runs_the_agent(
+    sequence_campaign, fake_session,
+):
+    from types import SimpleNamespace
+
+    from chat.models import ChatMessage
+    from django.contrib.contenttypes.models import ContentType
+    from linkedin.tasks.follow_up import handle_follow_up
+
+    started = timezone.now() - timedelta(days=3)
+    deal = _deal(
+        sequence_campaign, "jane-doe", state=ProfileState.CONNECTED,
+        seq_started_at=started.isoformat(), seq_msg_index=1,
+        seq_handoff_at=timezone.now().isoformat(),
+    )
+    ChatMessage.objects.create(
+        content_type=ContentType.objects.get_for_model(Lead),
+        object_id=deal.lead_id,
+        content="What assessment?",
+        linkedin_urn="urn:li:msg:reply-2",
+        is_outgoing=False,
+    )
+    task = _task(sequence_campaign, Task.TaskType.FOLLOW_UP, public_id="jane-doe")
+    decision = SimpleNamespace(
+        action="wait", message=None, outcome=None, follow_up_hours=24,
+    )
+
+    with patch(
+        "linkedin.agents.follow_up.run_follow_up_agent", return_value=decision,
+    ) as agent, patch(
+        "linkedin.db.summaries.materialize_profile_summary_if_missing",
+    ), patch(
+        "linkedin.actions.message.send_raw_message",
+    ) as send:
+        handle_follow_up(task, fake_session, {})
+
+    agent.assert_called_once()
+    send.assert_not_called()
+    assert Task.objects.filter(
+        task_type=Task.TaskType.FOLLOW_UP,
+        payload__public_id="jane-doe",
+        status=Task.Status.PENDING,
+    ).exists()
 
 
 # ── Scheduler wiring ──
