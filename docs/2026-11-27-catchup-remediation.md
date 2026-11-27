@@ -5,9 +5,10 @@ Written by the assistant on 2026-11-27. Companion to `docs/2026-11-27-work-log.m
 changed, what was executed against the live database, and how to audit or revert
 each claim.
 
-Baseline before this work: `HEAD = 0e794fb`. The change is committed as `cf293ec`;
-the unrelated Docker build fix that was already dirty in the tree was split into
-`6dfe459` first, so the two can be reverted independently.
+Baseline before this work: `HEAD = 0e794fb`. The Catch Up change is committed as
+`cf293ec`. The Docker build hardening from earlier in the same session was already
+dirty in the tree and was committed separately as `6dfe459`, so the two revert
+independently.
 
 ---
 
