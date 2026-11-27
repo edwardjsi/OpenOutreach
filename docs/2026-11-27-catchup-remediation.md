@@ -5,8 +5,9 @@ Written by the assistant on 2026-11-27. Companion to `docs/2026-11-27-work-log.m
 changed, what was executed against the live database, and how to audit or revert
 each claim.
 
-Baseline: `HEAD = 0e794fb`, 0 commits today. All changes below are **uncommitted**
-in the working tree so they can be reviewed or discarded as one unit.
+Baseline before this work: `HEAD = 0e794fb`. The change is committed as `cf293ec`;
+the unrelated Docker build fix that was already dirty in the tree was split into
+`6dfe459` first, so the two can be reverted independently.
 
 ---
 
@@ -278,7 +279,7 @@ make worklog && sed -n '/Queue snapshot/,+4p' docs/$(date +%F)-work-log.md
 
 ### 7.4 Rollback
 
-Code (changes are uncommitted, so this restores `HEAD`):
+Code (revert one commit with `git revert cf293ec`, or both with `git revert 6dfe459 cf293ec`):
 
 ```bash
 git checkout -- linkedin/tasks/sequence.py linkedin/tasks/follow_up.py \
@@ -306,7 +307,7 @@ Note: messages already sent cannot be unsent. Rollback stops future sends only.
 
 ## 8. Open items
 
-- Nothing is committed. Review the diff, then commit as one change if accepted.
+- Committed as `cf293ec`. `git show --stat cf293ec` is the audit trail.
 - The daemon must be started (`make run` / `make up`) for the 74 queued turns to
   fire. Today's message budget (120) already has 65 used, so roughly 55 go
   tonight and the rest tomorrow; the handler re-enqueues when over quota.
