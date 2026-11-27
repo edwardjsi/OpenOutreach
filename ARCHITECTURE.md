@@ -182,7 +182,7 @@ Three apps in `INSTALLED_APPS`:
 
 ## Docker
 
-Base image: `mcr.microsoft.com/playwright/python:v1.55.0-noble`. VNC on port 5900. `BUILD_ENV` arg selects requirements. Dockerfile at `compose/linkedin/Dockerfile`. Install: uv pip → DjangoCRM `--no-deps` → requirements → Playwright chromium.
+Both stages use `python:3.12-slim-bookworm`; Playwright is not the base image. The `deps` stage installs `requirements/${BUILD_ENV}.txt` with `uv pip --system` inside a BuildKit cache mount (`/root/.cache/uv`) with `UV_HTTP_TIMEOUT=120` / `UV_HTTP_RETRIES=10`, so a stalled PyPI CDN fetch does not fail the build and wheels survive between builds. The `runtime` stage copies the installed site-packages, installs `libatomic1` (required by the bundled Playwright Node driver — it is what runs `playwright install`, so the library must exist before that command can work), installs Playwright Chromium to `PLAYWRIGHT_BROWSERS_PATH=/opt/pw-browsers`, adds the Xvfb/x11vnc/noVNC stack on port 5900, and runs as non-root user `ubuntu` (uid 1000). Dockerfile at `compose/linkedin/Dockerfile`; `local.yml` passes `BUILD_ENV=local`.
 
 ## CI/CD
 
