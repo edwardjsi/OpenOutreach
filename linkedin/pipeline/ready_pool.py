@@ -17,11 +17,23 @@ from linkedin.enums import ProfileState
 logger = logging.getLogger(__name__)
 
 
-def promote_to_ready(session, qualifier: BayesianQualifier, threshold: float) -> int:
-    """Promote QUALIFIED profiles above GP confidence threshold to READY_TO_CONNECT.
+def promote_to_ready(
+    session,
+    qualifier: BayesianQualifier,
+    threshold: float,
+    min_supply: int = 0,
+) -> int:
+    """Promote QUALIFIED profiles to READY_TO_CONNECT, with an optional floor.
 
-    Returns the number of profiles promoted. Returns 0 when the GP model
-    is not fitted (cold start) or when no QUALIFIED profiles exist.
+    Profiles above *threshold* are promoted first. When *min_supply* is set
+    and the ready pool is shorter than that, the highest-probability remaining
+    QUALIFIED profiles are promoted regardless of the threshold until the pool
+    reaches the floor. Every QUALIFIED profile was already approved by the
+    LLM; the GP threshold ranks them, and the daily connect quota bounds how
+    many are actually contacted.
+
+    Returns the number of profiles promoted. Returns 0 when the GP model is
+    not fitted (cold start) or when no QUALIFIED profiles exist.
     """
     from crm.models import Lead
 
@@ -46,13 +58,28 @@ def promote_to_ready(session, qualifier: BayesianQualifier, threshold: float) ->
     if probs is None:
         return 0
 
+    ranked = sorted(zip(probs, valid), key=lambda pair: pair[0], reverse=True)
+    chosen = [(float(prob), p) for prob, p in ranked if prob > threshold]
+
+    if min_supply:
+        already_ready = len(get_ready_to_connect_profiles(session))
+        shortfall = max(min_supply - already_ready - len(chosen), 0)
+        chosen_leads = {p.get("lead_id") for _prob, p in chosen}
+        for prob, p in ranked:
+            if shortfall <= 0:
+                break
+            if p.get("lead_id") in chosen_leads:
+                continue
+            chosen.append((float(prob), p))
+            chosen_leads.add(p.get("lead_id"))
+            shortfall -= 1
+
     promoted = 0
-    for prob, p in zip(probs, valid):
-        if prob > threshold:
-            pid = p.get("public_identifier", "?")
-            logger.info("%s READY_TO_CONNECT (P(f>0.5)=%.3f)", pid, prob)
-            set_profile_state(session, p["public_identifier"], ProfileState.READY_TO_CONNECT.value)
-            promoted += 1
+    for prob, p in chosen:
+        pid = p.get("public_identifier", "?")
+        logger.info("%s READY_TO_CONNECT (P(f>0.5)=%.3f)", pid, prob)
+        set_profile_state(session, p["public_identifier"], ProfileState.READY_TO_CONNECT.value)
+        promoted += 1
 
     return promoted
 

@@ -47,6 +47,13 @@ def handle_send_intro(task, session, qualifiers):
         campaign, colored("\u25b6 send_intro", "green", attrs=["bold"]), public_id,
     )
 
+    from linkedin.optout import enforce_finance_optout
+
+    if enforce_finance_optout(deal.lead):
+        logger.info("[%s] send_intro %s: finance opt-out — skipping", campaign, public_id)
+        _schedule_next(campaign, session)
+        return
+
     remaining = session.linkedin_profile.remaining_quota(
         ActionLog.ActionType.FOLLOW_UP, campaign=campaign,
     )

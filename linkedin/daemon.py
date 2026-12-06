@@ -17,6 +17,8 @@ from linkedin.conf import (
     ACTIVE_START_HOUR,
     ACTIVE_TIMEZONE,
     CAMPAIGN_CONFIG,
+    CATCHUP_PREFLIGHT_DELAY_SECONDS,
+    CATCHUP_PRIORITY_THRESHOLD,
     DAEMON_MAX_RUNTIME_HOURS,
     ENABLE_ACTIVE_HOURS,
     REST_DAYS,
@@ -282,6 +284,61 @@ def seconds_until_active() -> float:
 # ------------------------------------------------------------------
 
 
+def _run_catchup_preflight(session) -> None:
+    """Run today's Catch Up scan now, before the queue, so the backlog is known first.
+
+    The queue can hold hundreds of overdue follow-ups; relying on scheduled_at
+    order would let them run before the scan. Claiming the scan directly here
+    makes "identify catchups first" a guarantee even after a daemon restart.
+    """
+    task = (
+        Task.objects.filter(
+            task_type=Task.TaskType.CATCHUP_SCAN,
+            status=Task.Status.PENDING,
+        )
+        .order_by("-scheduled_at")
+        .first()
+    )
+    if task is None:
+        return
+
+    task.mark_running()
+    try:
+        with failure_diagnostics(session):
+            handle_catchup_scan(task, session, {})
+    except Exception:
+        task.mark_failed()
+        logger.exception("Catch Up preflight scan failed")
+        return
+    task.mark_completed()
+
+
+def log_run_summary(session) -> None:
+    """Log the day's connect and Catch Up outcome (audit, no state change)."""
+    from linkedin.models import ActionLog, DraftedCatchUp
+
+    day_start = timezone.now().replace(hour=0, minute=0, second=0, microsecond=0)
+    connects = ActionLog.objects.filter(
+        action_type=ActionLog.ActionType.CONNECT,
+        created_at__gte=day_start,
+    ).count()
+    quota = session.linkedin_profile.connect_daily_limit
+    cards = DraftedCatchUp.objects.filter(created_at__gte=day_start).count()
+    sent = DraftedCatchUp.objects.filter(sent_at__gte=day_start).count()
+
+    logger.info(
+        colored("Run summary", "cyan", attrs=["bold"])
+        + " — connects %d/%s (target 20–30); Catch Up %d card(s), %d sent",
+        connects, quota if quota is not None else "∞", cards, sent,
+    )
+    if connects < 20 and cards < CATCHUP_PRIORITY_THRESHOLD:
+        logger.warning(
+            "Connect target missed: %d < 20 and only %d Catch Up card(s) — "
+            "investigate candidate supply and window timing",
+            connects, cards,
+        )
+
+
 def run_daemon(session):
     from linkedin.models import Campaign
     from linkedin.tasks import scheduler
@@ -289,12 +346,34 @@ def run_daemon(session):
     cfg = CAMPAIGN_CONFIG
     runtime = RuntimeLimit(DAEMON_MAX_RUNTIME_HOURS)
 
-    # Open today's connect window once per UTC day. A restart on the same
-    # day reuses the stored anchor (no second batch); only a fresh window
-    # pulls pending connects forward to this process start.
-    if scheduler.open_connect_window(session.linkedin_profile):
-        scheduler.align_pending_connects()
+    # Clear opt-outs first: scan stored inbound messages so no catch-up,
+    # connect, or sequence task can contact a lead who already asked not to be
+    # contacted. Idempotent, so it is safe on every daemon start.
+    from linkedin.optout import scan_messages_for_optouts
+
+    matched, applied = scan_messages_for_optouts(apply=True)
+    if matched:
+        logger.info(
+            "Opt-out sweep — %d message(s) matched, %d new opt-out(s)",
+            matched, applied,
+        )
+
+    # Catch Up takes the first slot: the daily scan runs before the connect
+    # batch so the day's backlog is known before connect volume is decided.
+    scheduler.seed_catchup_scan()
     scheduler.align_pending_catchup_scans()
+    scanned = scheduler.catchup_scan_ran_today()
+    if not scanned:
+        _run_catchup_preflight(session)
+        scanned = scheduler.catchup_scan_ran_today()
+
+    # Open today's connect window once per UTC day. A restart inside the
+    # window reuses the anchor; a restart after it closed re-anchors (the
+    # ActionLog daily cap still bounds the batch).
+    if scheduler.open_connect_window(session.linkedin_profile):
+        scheduler.align_pending_connects(
+            delay_seconds=0 if scanned else CATCHUP_PREFLIGHT_DELAY_SECONDS,
+        )
 
     # Catch Up owns its own campaign; create it before qualifiers and task
     # seeding so it appears in the campaign list for logs and Admin.
@@ -328,6 +407,7 @@ def run_daemon(session):
     # so sleeping until the next scheduled_at is safe.
     while True:
         if runtime.expired():
+            log_run_summary(session)
             logger.info(
                 colored("Runtime limit reached", "yellow", attrs=["bold"])
                 + " — stopping daemon",

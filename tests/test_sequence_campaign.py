@@ -384,6 +384,7 @@ def test_handed_off_thread_runs_the_agent(
     task = _task(sequence_campaign, Task.TaskType.FOLLOW_UP, public_id="jane-doe")
     decision = SimpleNamespace(
         action="wait", message=None, outcome=None, follow_up_hours=24,
+        finance_opt_out=False,
     )
 
     with patch(

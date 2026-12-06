@@ -193,9 +193,11 @@ in `catchup_messages.md` (Day 0, 2, 6, 13, 20, 29, 44). An inbound reply ends
 the sequence; an exhausted sequence marks the Deal COMPLETED with the
 `unresponsive` outcome.
 
-Leads with any non-FAILED Deal are skipped, so Catch Up
-never double-messages an active pipeline entry. `Lead.disqualified` is set by
-the connect path (no Connect button) and does not block Catch Up messages.
+Finance opt-outs and leads already in the Catch Up campaign are skipped, so a
+second catch-up never stacks on an active catch-up sequence. Leads engaged in
+other campaigns are still messaged — the catch-up is a light-touch greeting.
+`Lead.disqualified` is set by the connect path (no Connect button) and does not
+block Catch Up messages.
 
 ## Sequence Campaigns
 

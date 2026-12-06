@@ -78,6 +78,14 @@ def handle_follow_up(task, session, qualifiers):
         logger.warning("follow_up: no Deal for %s — skipping", public_id)
         return
 
+    from linkedin.optout import enforce_finance_optout
+
+    if enforce_finance_optout(deal.lead):
+        logger.info(
+            "[%s] follow_up %s: finance opt-out — closing", session.campaign, public_id,
+        )
+        return
+
     if is_sequence_campaign(deal.campaign) and not is_handed_off(deal):
         handle_sequence_follow_up(task, session, deal)
         return
@@ -89,6 +97,19 @@ def handle_follow_up(task, session, qualifiers):
 
     materialize_profile_summary_if_missing(deal, session)
     decision = run_follow_up_agent(session, deal)
+
+    if decision.finance_opt_out:
+        from linkedin.optout import mark_finance_optout
+
+        mark_finance_optout(
+            deal.lead,
+            reason="Agent-detected finance opt-out",
+            source="follow_up_agent",
+        )
+        logger.info(
+            "[%s] follow_up %s: finance opt-out — closed", session.campaign, public_id,
+        )
+        return
 
     profile = deal_to_send_profile(deal)
 

@@ -31,6 +31,7 @@ import logging
 import random
 from datetime import timedelta
 
+from django.db.models import Q
 from django.utils import timezone
 
 from linkedin.conf import (
@@ -191,14 +192,25 @@ def open_connect_window(
     """Open the daily connect window, persisting its anchor on *profile*.
 
     Returns True when this process opened a fresh window; False when the
-    stored anchor is from the same UTC day, in which case the process reuses
-    it and a restart never opens a second connect batch that day.
+    stored anchor is from the same day and its window is still open, in which
+    case the process reuses it and a restart never opens a second connect
+    batch that day.
+
+    A same-day restart *after* the window closed re-anchors to *now*. The
+    hard cap is ActionLog-counted (``connect_daily_limit``), so re-opening
+    the window cannot exceed the daily quota; it only stops a late start from
+    losing the rest of the batch.
     """
     now = when or timezone.now()
     stored = profile.connect_window_anchor
     if stored is not None and timezone.localdate(stored) == timezone.localdate(now):
-        set_connect_window_anchor(stored)
-        return False
+        if now < _window_end(stored):
+            set_connect_window_anchor(stored)
+            return False
+        logger.info(
+            "Connect window anchored at %s already closed — re-anchoring to %s",
+            stored, now,
+        )
 
     profile.connect_window_anchor = now
     profile.save(update_fields=["connect_window_anchor"])
@@ -320,15 +332,30 @@ def _spread_delay_seconds(
 
 def align_pending_connects(
     now: datetime.datetime | None = None,
+    delay_seconds: float = 0,
 ) -> int:
     """Pull pending connect tasks forward to the current window.
 
     Called once at daemon start. Tasks left over from a previous process may
     be scheduled hours or days ahead; the new process owns the window now.
+    *delay_seconds* holds the batch back while the Catch Up scan runs.
     """
     now = now or timezone.now()
     anchor = _anchor(now)
-    target = max(now, anchor)
+    target = max(now, anchor) + timedelta(seconds=max(delay_seconds, 0))
+    return Task.objects.filter(
+        task_type=Task.TaskType.CONNECT,
+        status=Task.Status.PENDING,
+    ).update(scheduled_at=target)
+
+
+def push_pending_connects(
+    delay_seconds: float,
+    now: datetime.datetime | None = None,
+) -> int:
+    """Push every pending connect task behind a Catch Up batch."""
+    now = now or timezone.now()
+    target = now + timedelta(seconds=max(delay_seconds, 0))
     return Task.objects.filter(
         task_type=Task.TaskType.CONNECT,
         status=Task.Status.PENDING,
@@ -338,11 +365,18 @@ def align_pending_connects(
 def catchup_scan_delay_seconds(
     now: datetime.datetime | None = None,
 ) -> float:
-    """Seconds until the daily Catch Up scan (just after the connect window)."""
+    """Seconds until the next daily Catch Up scan.
+
+    The scan normally runs at daemon start; this helper supplies the fallback
+    slot just after the connect window. When today's scan already ran, skip to
+    tomorrow instead of re-scanning this afternoon.
+    """
     now = now or timezone.now()
     anchor = _anchor(now)
     target = _window_end(anchor) + timedelta(seconds=CATCHUP_SCAN_DELAY_SECONDS)
     while target <= now:
+        target += timedelta(days=1)
+    if catchup_scan_ran_today(now) and timezone.localdate(target) == timezone.localdate(now):
         target += timedelta(days=1)
     return (target - now).total_seconds()
 
@@ -358,35 +392,40 @@ def catchup_send_interval_seconds(count, now=None) -> float:
     return max(CATCHUP_SEND_MIN_INTERVAL_SECONDS, available / count)
 
 
-def _catchup_scan_completed_today(now: datetime.datetime | None = None) -> bool:
-    """True when a Catch Up scan already completed on the current UTC day."""
+def catchup_scan_ran_today(now: datetime.datetime | None = None) -> bool:
+    """True when a Catch Up scan already ran today.
+
+    RUNNING counts: the scan handler enqueues its successor while its own row
+    is still RUNNING, before ``mark_completed`` fires.
+    """
     now = now or timezone.now()
     day_start = timezone.localtime(now).replace(
         hour=0, minute=0, second=0, microsecond=0,
     )
     return Task.objects.filter(
         task_type=Task.TaskType.CATCHUP_SCAN,
-        status=Task.Status.COMPLETED,
-        completed_at__gte=day_start,
+    ).filter(
+        Q(status=Task.Status.COMPLETED, completed_at__gte=day_start)
+        | Q(status=Task.Status.RUNNING, started_at__gte=day_start)
     ).exists()
 
 
 def align_pending_catchup_scans(
     now: datetime.datetime | None = None,
 ) -> int:
-    """Move a leftover scan task to this process's post-window slot.
+    """Move a leftover scan task to this process's startup slot.
 
-    Skipped when a scan already completed today: the daily catch-up pass
-    must not repeat just because the daemon was restarted.
+    The scan runs before connects so the day's Catch Up backlog is known
+    first. Skipped when a scan already ran today: the daily pass must not
+    repeat just because the daemon was restarted.
     """
     now = now or timezone.now()
-    if _catchup_scan_completed_today(now):
+    if catchup_scan_ran_today(now):
         return 0
-    target = now + timedelta(seconds=catchup_scan_delay_seconds(now))
     return Task.objects.filter(
         task_type=Task.TaskType.CATCHUP_SCAN,
         status=Task.Status.PENDING,
-    ).update(scheduled_at=target)
+    ).update(scheduled_at=now)
 
 
 # ── State-transition hook ─────────────────────────────────────────────
@@ -480,7 +519,7 @@ def _seed_deal_tasks(session) -> None:
             on_deal_state_entered(deal)
 
 
-def _seed_catchup_scan() -> None:
+def seed_catchup_scan() -> None:
     """Ensure exactly one Catch Up scan is pending."""
     from linkedin.conf import CATCHUP_ENABLED
 
@@ -491,14 +530,7 @@ def _seed_catchup_scan() -> None:
         status=Task.Status.PENDING,
     ).exists():
         return
-
-    now = timezone.now()
-    delay = catchup_scan_delay_seconds(now)
-    if _catchup_scan_completed_today(now):
-        target = now + timedelta(seconds=delay)
-        if timezone.localdate(target) == timezone.localdate(now):
-            delay += 86400  # today's scan already ran; wait for tomorrow
-    enqueue_catchup_scan(delay_seconds=delay)
+    enqueue_catchup_scan(delay_seconds=catchup_scan_delay_seconds())
 
 
 def _seed_catchup_sends() -> None:
@@ -531,7 +563,7 @@ def reconcile(session) -> None:
     _recover_stale_running_tasks()
     _seed_connect_tasks(session)
     _seed_deal_tasks(session)
-    _seed_catchup_scan()
+    seed_catchup_scan()
     _seed_catchup_sends()
 
     pending_count = Task.objects.pending().count()

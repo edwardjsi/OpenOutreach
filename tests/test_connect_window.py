@@ -90,9 +90,21 @@ def test_same_day_restart_reuses_the_anchor(fake_session):
     assert scheduler.open_connect_window(profile, when=morning) is True
     assert profile.connect_window_anchor == morning
 
-    later = morning + timedelta(hours=5)
+    later = morning + timedelta(minutes=30)
     assert scheduler.open_connect_window(profile, when=later) is False
     assert scheduler._connect_window_anchor == morning
+
+
+@pytest.mark.django_db
+def test_same_day_restart_after_window_reanchors(fake_session):
+    profile = fake_session.linkedin_profile
+    morning = timezone.now().replace(hour=8, minute=0, second=0, microsecond=0)
+    scheduler.open_connect_window(profile, when=morning)
+
+    later = morning + timedelta(hours=scheduler.CONNECT_WINDOW_HOURS, minutes=5)
+    assert scheduler.open_connect_window(profile, when=later) is True
+    assert profile.connect_window_anchor == later
+    assert scheduler._connect_window_anchor == later
 
 
 @pytest.mark.django_db

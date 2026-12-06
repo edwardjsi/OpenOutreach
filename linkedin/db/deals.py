@@ -64,6 +64,7 @@ def _deals_at_state(session, state: ProfileState) -> list:
     qs = Deal.objects.filter(
         state=state,
         campaign=session.campaign,
+        lead__finance_opt_out=False,
     ).select_related("lead")
     return [_deal_to_profile_dict(d) for d in qs]
 

@@ -198,6 +198,12 @@ def handle_sequence_follow_up(task, session, deal) -> None:
     campaign_id = deal.campaign_id
     campaign = deal.campaign
 
+    from linkedin.optout import enforce_finance_optout
+
+    if enforce_finance_optout(deal.lead):
+        logger.info("sequence follow-up %s: finance opt-out — dropping", public_id)
+        return
+
     # A task can outlive its Deal (reply, manual close, stale sweep). Never
     # message a sequence that is already terminal.
     if deal.state != ProfileState.CONNECTED.value:

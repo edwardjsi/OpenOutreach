@@ -68,7 +68,8 @@ DAEMON_MAX_RUNTIME_HOURS = 4.2
 # The daily connect batch is anchored to daemon start (`make up` /
 # `manage.py rundaemon`). The daemon spreads `connect_daily_limit` across
 # CONNECT_WINDOW_HOURS, jitters each gap, then opens the next batch at the
-# same anchor time tomorrow.
+# same anchor time tomorrow. A restart after the window closed re-anchors;
+# the ActionLog daily cap still bounds the batch.
 CONNECT_WINDOW_HOURS = 2
 CONNECT_WINDOW_JITTER = 0.15
 CONNECT_WINDOW_MIN_INTERVAL_SECONDS = 60
@@ -82,22 +83,34 @@ MESSAGE_MIN_INTERVAL_SECONDS = 60
 
 # ----------------------------------------------------------------------
 # Catch Up automation
-# Once a day, shortly after the connect window closes, the daemon scrapes
-# LinkedIn's Catch Up page, sends the pre-filled messages, and runs the
-# deterministic follow-up sequence from catchup_messages.md.
+# The daily scan runs first, at daemon start, so the day's backlog is known
+# before connect volume is decided. Below CATCHUP_PRIORITY_THRESHOLD the
+# connects start right after the scan; at or above it the catchup send batch
+# goes first and connects run best-effort afterwards.
 # ----------------------------------------------------------------------
 CATCHUP_ENABLED = True
-CATCHUP_SCAN_DELAY_SECONDS = 600          # 10 min after the connect window
+CATCHUP_SCAN_DELAY_SECONDS = 600          # fallback slot when no scan is due at start
 CATCHUP_SEND_MIN_INTERVAL_SECONDS = 60    # floor when spreading a batch
 CATCHUP_MAX_ATTEMPTS = 3
+CATCHUP_PRIORITY_THRESHOLD = 15           # cards; tune after a week of data
+CATCHUP_PREFLIGHT_DELAY_SECONDS = 120     # connect start offset while the scan runs
+
+# ----------------------------------------------------------------------
+# Finance opt-out
+# A lead who explicitly says they do not want to discuss personal finance is
+# never messaged again. Detection runs on inbound messages; the flag lives on
+# Lead. In this deployment every campaign is finance outreach.
+# ----------------------------------------------------------------------
+FINANCE_OPTOUT_GUARD_ENABLED = True
 
 CAMPAIGN_CONFIG = {
     "check_pending_recheck_after_hours": 24,
     "qualification_n_mc_samples": 100,
-    "min_ready_to_connect_prob": 0.9,
+    "min_ready_to_connect_prob": 0.6,
+    "connect_supply_target": 30,
     "min_positive_pool_prob": 0.20,
     "embedding_model": "BAAI/bge-small-en-v1.5",
-    "connect_no_candidate_delay_seconds": 300,
+    "connect_no_candidate_delay_seconds": 60,
     "enrich_min_delay_seconds": 6,
     "enrich_max_delay_seconds": 10,
     "enrich_max_per_page": 10,

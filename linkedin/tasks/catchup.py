@@ -10,6 +10,7 @@ from django.utils import timezone
 from linkedin.conf import (
     CATCHUP_ENABLED,
     CATCHUP_MAX_ATTEMPTS,
+    CATCHUP_PRIORITY_THRESHOLD,
 )
 from linkedin.enums import ProfileState
 from linkedin.models import ActionLog, DraftedCatchUp
@@ -46,27 +47,37 @@ def get_catchup_campaign(session):
     return campaign
 
 
-def _already_engaged(public_id: str) -> bool:
-    """True when the lead already has a non-failed Deal in any campaign."""
+def _already_in_catchup(public_id: str) -> bool:
+    """True when the lead already has a non-failed Deal in the Catch Up campaign."""
     from crm.models import Deal
 
     return (
-        Deal.objects.filter(lead__public_identifier=public_id)
+        Deal.objects.filter(
+            lead__public_identifier=public_id,
+            campaign__name=CATCHUP_CAMPAIGN_NAME,
+        )
         .exclude(state=ProfileState.FAILED)
         .exists()
     )
 
 
 def _should_skip(public_id: str) -> bool:
-    """True when the lead already has a non-failed Deal in some campaign.
+    """True when the lead must not receive a Catch Up message.
 
-    ``Lead.disqualified`` is deliberately not consulted: it is set when a
-    *connection request* could not be sent, which says nothing about whether
-    the person can be messaged. A Catch Up card only exists for someone who is
-    already reachable — in practice, "no Connect button" usually means the two
-    accounts are already connected.
+    A finance opt-out is absolute. A lead already in the Catch Up campaign is
+    skipped so a second catch-up cannot stack on an active catch-up sequence.
+    Leads engaged in other campaigns are allowed: the card is a light-touch
+    greeting and should not be withheld just because another campaign is
+    already running for that person.
+
+    Lead.disqualified is deliberately not consulted: it is set when a
+    connection request could not be sent, which says nothing about whether the
+    person can be messaged. A Catch Up card only exists for someone who is
+    already reachable.
     """
-    return _already_engaged(public_id)
+    from linkedin.optout import is_finance_opted_out
+
+    return is_finance_opted_out(public_id) or _already_in_catchup(public_id)
 
 
 def _jitter(seconds: float) -> float:
@@ -81,6 +92,7 @@ def handle_catchup_scan(task, session, qualifiers):
         catchup_scan_delay_seconds,
         enqueue_catchup_scan,
         enqueue_send_catchup,
+        push_pending_connects,
     )
 
     if not CATCHUP_ENABLED:
@@ -123,8 +135,19 @@ def handle_catchup_scan(task, session, qualifiers):
         enqueue_send_catchup(draft.pk, delay_seconds=_jitter(index * spacing))
     queued = len(eligible)
 
+    priority = queued >= CATCHUP_PRIORITY_THRESHOLD
+    if priority:
+        # Catchups own the first slot: hold connects until the batch is done.
+        push_pending_connects((queued - 1) * spacing + 60)
+
     logger.info(
-        "Catch Up scan: %d card(s), %d send(s) queued", len(cards), queued,
+        "Catch Up backlog: %d card(s): %s",
+        queued, ", ".join(d.name for d in eligible) or "(none)",
+    )
+    logger.info(
+        "Catch Up scan: %d card(s), %d send(s) queued — %s",
+        len(cards), queued,
+        "catchups first" if priority else "below threshold, connects first",
     )
     enqueue_catchup_scan(delay_seconds=catchup_scan_delay_seconds())
 
@@ -148,6 +171,14 @@ def handle_send_catchup(task, session, qualifiers):
     if not public_id:
         draft.status = DraftedCatchUp.Status.FAILED
         draft.save(update_fields=["status"])
+        return
+
+    from linkedin.optout import is_finance_opted_out
+
+    if is_finance_opted_out(public_id):
+        draft.status = DraftedCatchUp.Status.SKIPPED
+        draft.save(update_fields=["status"])
+        logger.info("Catch Up: skipped %s (finance opt-out)", draft.name)
         return
 
     if _should_skip(public_id):

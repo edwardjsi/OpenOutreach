@@ -67,6 +67,12 @@ def send_raw_message(session, profile: Dict[str, Any], message: str) -> bool:
     """Send an arbitrary message to a profile. Returns True if sent."""
     public_identifier = profile.get("public_identifier")
 
+    from linkedin.optout import is_finance_opted_out
+
+    if is_finance_opted_out(public_identifier):
+        logger.warning("Refusing to message %s: finance opt-out", public_identifier)
+        return False
+
     if _send_message(session, profile, message):
         return True
     dump_page_html(session, profile, category="message_direct")

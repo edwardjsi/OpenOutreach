@@ -88,6 +88,7 @@ def get_leads_for_qualification(session) -> list:
 
     leads = Lead.objects.filter(
         disqualified=False,
+        finance_opt_out=False,
     ).exclude(
         deal__campaign=session.campaign,
     )

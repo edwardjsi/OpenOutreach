@@ -41,6 +41,44 @@ def _update_deal_chat_summary(session, lead, new_messages):
     update_chat_summary(deal, new_messages)
 
 
+def _maybe_mark_finance_optout(lead, message) -> None:
+    """Persist a permanent finance opt-out found in an inbound message."""
+    from linkedin.conf import FINANCE_OPTOUT_GUARD_ENABLED
+
+    if not FINANCE_OPTOUT_GUARD_ENABLED or lead.finance_opt_out:
+        return
+
+    from linkedin.optout import is_finance_optout, mark_finance_optout
+
+    if not is_finance_optout(message.content or ""):
+        return
+    mark_finance_optout(
+        lead,
+        reason="Explicit finance opt-out",
+        evidence=message.content or "",
+        source="chat_sync",
+    )
+
+
+def _maybe_mark_optout_codeword(lead, message) -> None:
+    """Treat the operator's codeword reply as a permanent opt-out for the lead."""
+    from linkedin.conf import FINANCE_OPTOUT_GUARD_ENABLED
+
+    if not FINANCE_OPTOUT_GUARD_ENABLED or lead.finance_opt_out:
+        return
+
+    from linkedin.optout import is_optout_codeword, mark_finance_optout
+
+    if not is_optout_codeword(message.content or ""):
+        return
+    mark_finance_optout(
+        lead,
+        reason="Opt-out codeword sent",
+        evidence=message.content or "",
+        source="optout_codeword",
+    )
+
+
 def _sync_from_api(session, public_identifier: str, lead, ct) -> list:
     """Fetch messages from Voyager API and upsert into DB.
 
@@ -96,6 +134,10 @@ def _sync_from_api(session, public_identifier: str, lead, ct) -> list:
         )
         if created:
             new_messages.append(obj)
+            if is_outgoing:
+                _maybe_mark_optout_codeword(lead, obj)
+            else:
+                _maybe_mark_finance_optout(lead, obj)
             logger.debug("sync: new message from %s for %s", parsed["sender_name"], public_identifier)
 
     # Sort new messages chronologically so the LLM sees them in order.

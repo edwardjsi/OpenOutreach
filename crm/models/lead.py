@@ -18,6 +18,11 @@ class Lead(models.Model):
     urn = models.CharField(max_length=200, null=True, blank=True, unique=True, db_index=True)
     embedding = models.BinaryField(null=True, blank=True)
     disqualified = models.BooleanField(default=False)
+    # Permanent finance opt-out: set when the lead explicitly refuses to
+    # discuss personal finance. No finance message may be sent afterwards.
+    finance_opt_out = models.BooleanField(default=False)
+    finance_opt_out_at = models.DateTimeField(null=True, blank=True)
+    finance_opt_out_reason = models.TextField(blank=True, default="")
     creation_date = models.DateTimeField(default=timezone.now)
     update_date = models.DateTimeField(auto_now=True)
 
@@ -137,6 +142,10 @@ class Lead(models.Model):
 
         label_by_lead: dict[int, int] = {}
         for lid, state, outcome in deals:
+            if outcome == Outcome.OPTED_OUT:
+                # A refusal says nothing about qualification quality; keep it
+                # out of the GP training set.
+                continue
             if state == ProfileState.FAILED:
                 if outcome == Outcome.WRONG_FIT:
                     label_by_lead[lid] = 0

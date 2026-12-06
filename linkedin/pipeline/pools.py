@@ -138,14 +138,20 @@ def ready_source(session, qualifier: BayesianQualifier, threshold: float | None 
             yield candidate
             continue
 
-        promoted = promote_to_ready(session, qualifier, threshold)
+        promoted = promote_to_ready(
+            session, qualifier, threshold,
+            min_supply=CAMPAIGN_CONFIG.get("connect_supply_target", 0),
+        )
         if promoted > 0:
             continue
 
         # Pull one qualification from upstream — may shift the GP model
         if next(qualify, None) is not None:
             # Re-check promote after new label
-            promote_to_ready(session, qualifier, threshold)
+            promote_to_ready(
+                session, qualifier, threshold,
+                min_supply=CAMPAIGN_CONFIG.get("connect_supply_target", 0),
+            )
             continue
 
         # Upstream exhausted

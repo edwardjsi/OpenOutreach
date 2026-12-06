@@ -32,10 +32,17 @@ class FollowUpDecision(BaseModel):
     )
     outcome: Literal[
         "converted", "not_interested", "wrong_fit", "no_budget",
-        "has_solution", "bad_timing", "unresponsive",
+        "has_solution", "bad_timing", "unresponsive", "opted_out",
     ] | None = Field(
         default=None,
         description="Why the conversation ended. Required when action='mark_completed'.",
+    )
+    finance_opt_out: bool = Field(
+        default=False,
+        description=(
+            "True when the lead has explicitly said they do not want to discuss "
+            "personal finance. Set action='mark_completed' with outcome='opted_out'."
+        ),
     )
     follow_up_hours: float = Field(
         description="Hours until next follow-up. Always required — you decide the pace.",

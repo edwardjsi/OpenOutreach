@@ -88,6 +88,14 @@ def handle_connect(task, session, qualifiers):
         return
 
     public_id = candidate["public_identifier"]
+
+    from linkedin.optout import is_finance_opted_out
+
+    if is_finance_opted_out(public_id):
+        logger.info("connect skipped for %s: finance opt-out", public_id)
+        _reschedule()
+        return
+
     profile = candidate.get("profile") or candidate
 
     from crm.models import Deal

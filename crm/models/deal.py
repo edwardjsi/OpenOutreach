@@ -14,6 +14,7 @@ class Outcome(models.TextChoices):
     BAD_TIMING = "bad_timing"
     UNRESPONSIVE = "unresponsive"
     UNKNOWN = "unknown"
+    OPTED_OUT = "opted_out"
 
 
 class Deal(models.Model):

@@ -53,6 +53,28 @@ class TestPromoteToReady:
         assert alice_deal.state == ProfileState.READY_TO_CONNECT
         assert bob_deal.state == ProfileState.QUALIFIED
 
+    def test_supply_floor_promotes_top_qualified(self, fake_session):
+        _make_qualified(fake_session, "alice")
+        _make_qualified(fake_session, "bob")
+
+        scorer = BayesianQualifier(seed=42)
+
+        with patch(
+            "crm.models.lead.Lead.get_embedding",
+            return_value=np.ones(384),
+        ), patch.object(
+            scorer, "predict_probs", return_value=np.array([0.30, 0.20]),
+        ):
+            count = promote_to_ready(fake_session, scorer, threshold=0.9, min_supply=1)
+
+        assert count == 1
+
+        from crm.models import Deal
+        alice_deal = Deal.objects.get(lead__linkedin_url="https://www.linkedin.com/in/alice/")
+        bob_deal = Deal.objects.get(lead__linkedin_url="https://www.linkedin.com/in/bob/")
+        assert alice_deal.state == ProfileState.READY_TO_CONNECT
+        assert bob_deal.state == ProfileState.QUALIFIED
+
     def test_returns_zero_on_cold_start(self, fake_session):
         _make_qualified(fake_session)
 
