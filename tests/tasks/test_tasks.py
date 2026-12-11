@@ -12,7 +12,7 @@ from linkedin.db.leads import create_enriched_lead, promote_lead_to_deal
 from linkedin.models import ActionLog, Task
 from linkedin.ml.qualifier import BayesianQualifier
 from linkedin.enums import ProfileState
-from linkedin.exceptions import SkipProfile, ReachedConnectionLimit
+from linkedin.exceptions import ProfileInaccessibleError, ReachedConnectionLimit, SkipProfile
 from linkedin.tasks.connect import ConnectStrategy, handle_connect
 from linkedin.tasks.check_pending import handle_check_pending
 from linkedin.tasks.follow_up import handle_follow_up
@@ -108,6 +108,9 @@ class TestHandleConnect:
     @patch("linkedin.actions.status.get_connection_status")
     def test_sends_connection_and_records(self, mock_status, mock_send, mock_visit, mock_strategy, fake_session):
         _make_qualified(fake_session)
+        Deal.objects.filter(
+            lead__public_identifier="alice", campaign=fake_session.campaign,
+        ).update(connect_retry_after=timezone.now() + timedelta(hours=1))
         mock_strategy.return_value = _mock_strategy(self._candidate())
         mock_status.return_value = ProfileState.QUALIFIED
         mock_send.return_value = ProfileState.PENDING
@@ -118,6 +121,113 @@ class TestHandleConnect:
 
         _assert_deal_state(fake_session, "alice", ProfileState.PENDING)
         assert ActionLog.objects.filter(action_type=ActionLog.ActionType.CONNECT).count() == 1
+        deal = Deal.objects.get(lead__public_identifier="alice", campaign=fake_session.campaign)
+        assert deal.connect_retry_after is None
+
+    @patch("linkedin.tasks.connect.strategy_for")
+    @patch("linkedin.actions.connect.send_connection_request")
+    @patch("linkedin.actions.status.get_connection_status")
+    def test_playwright_failure_parks_lead_and_pauses(self, mock_status, mock_send, mock_strategy, fake_session):
+        from playwright.sync_api import TimeoutError as PlaywrightTimeoutError
+
+        from linkedin.conf import CONNECT_UI_FAILURE_PAUSE_SECONDS
+
+        _make_qualified(fake_session)
+        set_profile_state(fake_session, "alice", ProfileState.READY_TO_CONNECT.value)
+        mock_strategy.return_value = _mock_strategy(self._candidate())
+        mock_status.return_value = ProfileState.QUALIFIED
+        mock_send.side_effect = PlaywrightTimeoutError("send selector never matched")
+
+        task = _make_task(Task.TaskType.CONNECT, {"campaign_id": fake_session.campaign.pk})
+        qualifiers = _build_context(fake_session)
+        handle_connect(task, fake_session, qualifiers)
+
+        deal = Deal.objects.get(lead__public_identifier="alice", campaign=fake_session.campaign)
+        assert deal.state == ProfileState.READY_TO_CONNECT
+        assert deal.connect_retry_after is not None
+        assert deal.connect_retry_after > timezone.now()
+
+        next_task = Task.objects.filter(
+            task_type=Task.TaskType.CONNECT,
+            status=Task.Status.PENDING,
+            payload__campaign_id=fake_session.campaign.pk,
+        ).exclude(pk=task.pk).first()
+        assert next_task is not None
+        assert next_task.scheduled_at >= timezone.now() + timedelta(
+            seconds=CONNECT_UI_FAILURE_PAUSE_SECONDS - 5,
+        )
+
+    @patch("linkedin.tasks.connect.strategy_for")
+    @patch("linkedin.actions.connect.send_connection_request")
+    @patch("linkedin.actions.status.get_connection_status")
+    def test_two_ui_failures_disable_connects_for_today(
+        self, mock_status, mock_send, mock_strategy, fake_session,
+    ):
+        from playwright.sync_api import TimeoutError as PlaywrightTimeoutError
+
+        _make_qualified(fake_session)
+        mock_strategy.return_value = _mock_strategy(self._candidate())
+        mock_status.return_value = ProfileState.QUALIFIED
+        mock_send.side_effect = PlaywrightTimeoutError("selector broke")
+
+        qualifiers = _build_context(fake_session)
+
+        first = _make_task(Task.TaskType.CONNECT, {"campaign_id": fake_session.campaign.pk})
+        handle_connect(first, fake_session, qualifiers)
+        first.mark_completed()
+
+        # Emulate the daemon claiming the retry scheduled by the first failure.
+        retry = Task.objects.get(
+            task_type=Task.TaskType.CONNECT, status=Task.Status.PENDING,
+        )
+        retry.mark_running()
+        handle_connect(retry, fake_session, qualifiers)
+
+        profile = fake_session.linkedin_profile
+        assert profile._connect_ui_failures == 2
+        assert ActionLog.ActionType.CONNECT in profile._exhausted
+
+        next_connect = Task.objects.get(
+            task_type=Task.TaskType.CONNECT, status=Task.Status.PENDING,
+        )
+        assert next_connect.scheduled_at >= timezone.now() + timedelta(hours=20)
+
+        # Once tripped, later tasks must not touch the browser at all.
+        Task.objects.filter(
+            task_type=Task.TaskType.CONNECT, status=Task.Status.PENDING,
+        ).delete()
+        blocked = _make_task(Task.TaskType.CONNECT, {"campaign_id": fake_session.campaign.pk})
+        handle_connect(blocked, fake_session, qualifiers)
+
+        assert mock_send.call_count == 2
+        assert mock_status.call_count == 2
+        next_connect = Task.objects.get(
+            task_type=Task.TaskType.CONNECT, status=Task.Status.PENDING,
+        )
+        assert next_connect.scheduled_at >= timezone.now() + timedelta(hours=20)
+
+    @patch("linkedin.tasks.connect.strategy_for")
+    @patch("linkedin.actions.connect.send_connection_request")
+    @patch("linkedin.actions.status.get_connection_status")
+    def test_success_resets_ui_failure_streak(self, mock_status, mock_send, mock_strategy, fake_session):
+        from playwright.sync_api import TimeoutError as PlaywrightTimeoutError
+
+        _make_qualified(fake_session)
+        mock_strategy.return_value = _mock_strategy(self._candidate())
+        mock_status.return_value = ProfileState.QUALIFIED
+        mock_send.side_effect = PlaywrightTimeoutError("selector broke")
+
+        qualifiers = _build_context(fake_session)
+        first = _make_task(Task.TaskType.CONNECT, {"campaign_id": fake_session.campaign.pk})
+        handle_connect(first, fake_session, qualifiers)
+        assert fake_session.linkedin_profile._connect_ui_failures == 1
+
+        mock_send.side_effect = None
+        mock_send.return_value = ProfileState.PENDING
+        second = _make_task(Task.TaskType.CONNECT, {"campaign_id": fake_session.campaign.pk})
+        handle_connect(second, fake_session, qualifiers)
+
+        assert fake_session.linkedin_profile._connect_ui_failures == 0
 
     @patch("linkedin.tasks.connect.strategy_for")
     @patch("linkedin.actions.search.visit_profile")
@@ -293,6 +403,32 @@ class TestHandleCheckPending:
         qualifiers = _build_context(fake_session)
         handle_check_pending(task, fake_session, qualifiers)
         mock_status.assert_not_called()
+
+    @patch("linkedin.actions.status.get_connection_status")
+    def test_inaccessible_profile_marks_failed(self, mock_status, fake_session):
+        mock_status.side_effect = ProfileInaccessibleError("alice (HTTP 404)")
+        _make_pending(fake_session)
+
+        task = _make_task(
+            Task.TaskType.CHECK_PENDING,
+            {"campaign_id": fake_session.campaign.pk, "public_id": "alice", "backoff_hours": 24},
+        )
+        qualifiers = _build_context(fake_session)
+        handle_check_pending(task, fake_session, qualifiers)
+
+        _assert_deal_state(fake_session, "alice", ProfileState.FAILED)
+
+        from crm.models import Deal
+        from linkedin.url_utils import public_id_to_url
+        deal = Deal.objects.get(lead__linkedin_url=public_id_to_url("alice"))
+        assert "Profile inaccessible" in deal.reason
+
+        # FAILED has no implied task — nothing may re-seed the probe.
+        assert not Task.objects.filter(
+            task_type=Task.TaskType.CHECK_PENDING,
+            status=Task.Status.PENDING,
+            payload__public_id="alice",
+        ).exclude(pk=task.pk).exists()
 
 
 # ── handle_follow_up tests ─────────────────────────────────────

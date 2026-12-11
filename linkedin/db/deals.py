@@ -1,6 +1,8 @@
 import logging
+from datetime import timedelta
 
 from django.db import transaction
+from django.utils import timezone
 from termcolor import colored
 
 from linkedin.enums import ProfileState
@@ -33,6 +35,28 @@ def increment_connect_attempts(session, public_id: str) -> int:
     return deal.connect_attempts
 
 
+def park_connect_attempt(session, public_id: str, minutes: int) -> None:
+    """Skip this lead's connect attempts until *minutes* from now.
+
+    Set when the browser flow fails (stale selector, unexpected modal) so a
+    broken UI cannot re-visit the same profile in a loop.
+    """
+    from crm.models import Deal
+
+    Deal.objects.filter(
+        lead__public_identifier=public_id, campaign=session.campaign,
+    ).update(connect_retry_after=timezone.now() + timedelta(minutes=minutes))
+
+
+def clear_connect_park(session, public_id: str) -> None:
+    """Drop any pending connect cooldown for *public_id*."""
+    from crm.models import Deal
+
+    Deal.objects.filter(
+        lead__public_identifier=public_id, campaign=session.campaign,
+    ).update(connect_retry_after=None)
+
+
 def _deal_to_profile_dict(deal) -> dict:
     """Convert a Deal (with select_related lead) to a profile dict for lanes."""
     base = deal.lead.to_profile_dict()
@@ -57,16 +81,27 @@ def deal_to_send_profile(deal) -> dict:
     }
 
 
-def _deals_at_state(session, state: ProfileState) -> list:
-    """Return profile dicts for all Deals at the given state in this campaign."""
+def _deals_at_state(session, state: ProfileState, available_only: bool = False) -> list:
+    """Return profile dicts for all Deals at the given state in this campaign.
+
+    ``available_only`` skips Deals parked by a failed connect attempt
+    (``connect_retry_after`` in the future).
+    """
+    from django.db.models import Q
+
     from crm.models import Deal
 
     qs = Deal.objects.filter(
         state=state,
         campaign=session.campaign,
         lead__finance_opt_out=False,
-    ).select_related("lead")
-    return [_deal_to_profile_dict(d) for d in qs]
+    )
+    if available_only:
+        qs = qs.filter(
+            Q(connect_retry_after__isnull=True)
+            | Q(connect_retry_after__lte=timezone.now())
+        )
+    return [_deal_to_profile_dict(d) for d in qs.select_related("lead")]
 
 
 def _existing_deal_or_lead(public_id: str, campaign):
@@ -137,8 +172,10 @@ def get_qualified_profiles(session) -> list:
     return _deals_at_state(session, ProfileState.QUALIFIED)
 
 
-def get_ready_to_connect_profiles(session) -> list:
-    return _deals_at_state(session, ProfileState.READY_TO_CONNECT)
+def get_ready_to_connect_profiles(session, available_only: bool = False) -> list:
+    return _deals_at_state(
+        session, ProfileState.READY_TO_CONNECT, available_only=available_only,
+    )
 
 
 def get_profile_dict_for_public_id(session, public_id: str) -> dict | None:

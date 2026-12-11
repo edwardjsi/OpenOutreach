@@ -74,6 +74,16 @@ CONNECT_WINDOW_HOURS = 2
 CONNECT_WINDOW_JITTER = 0.15
 CONNECT_WINDOW_MIN_INTERVAL_SECONDS = 60
 
+# A browser failure during a connect attempt (stale selector, unexpected
+# modal) must never turn into a visit loop. The lead is parked for the rest
+# of the day (`find_ready_candidate` skips it) and the connect pump is
+# paused, so a broken UI cannot re-visit the same profile.
+CONNECT_UI_FAILURE_COOLDOWN_MINUTES = 360
+CONNECT_UI_FAILURE_PAUSE_SECONDS = 900
+# Consecutive browser failures across candidates before connects stop for
+# the day. Two mean the flow itself changed, not that one profile is odd.
+CONNECT_UI_FAILURE_LIMIT = 2
+
 # The dedicated message hour for batched sequence campaigns (Campaign.
 # send_window = message_hour). Starts MESSAGE_WINDOW_START_HOURS after the
 # connect-window anchor and runs for MESSAGE_WINDOW_HOURS.

@@ -85,8 +85,12 @@ def promote_to_ready(
 
 
 def find_ready_candidate(session, qualifier: BayesianQualifier) -> dict | None:
-    """Return the top-ranked READY_TO_CONNECT profile, or None."""
-    profiles = get_ready_to_connect_profiles(session)
+    """Return the top-ranked READY_TO_CONNECT profile, or None.
+
+    Deals parked after a browser failure (``Deal.connect_retry_after``) are
+    skipped so a stale selector cannot re-visit the same profile in a loop.
+    """
+    profiles = get_ready_to_connect_profiles(session, available_only=True)
     if not profiles:
         return None
 

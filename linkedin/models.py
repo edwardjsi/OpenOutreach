@@ -117,6 +117,9 @@ class LinkedInProfile(models.Model):
     def __init__(self, *args, **kwargs):
         super().__init__(*args, **kwargs)
         self._exhausted: dict[str, date] = {}
+        # Consecutive browser failures during connect attempts in this
+        # process. Two in a row mean the UI flow itself broke, not the lead.
+        self._connect_ui_failures = 0
 
     def can_execute(self, action_type: str, campaign=None) -> bool:
         """Check if the action is allowed under daily/weekly rate limits.
@@ -176,10 +179,19 @@ class LinkedInProfile(models.Model):
             linkedin_profile=self, campaign=campaign, action_type=action_type,
         )
 
-    def mark_exhausted(self, action_type: str) -> None:
+    def mark_exhausted(self, action_type: str, reason: str = "Rate limit") -> None:
         """Mark the action type as externally exhausted for today."""
         self._exhausted[action_type] = date.today()
-        logger.warning("Rate limit: %s externally exhausted for today", action_type)
+        logger.warning("%s: %s externally exhausted for today", reason, action_type)
+
+    def note_connect_ui_failure(self) -> int:
+        """Count a consecutive browser failure during a connect attempt."""
+        self._connect_ui_failures += 1
+        return self._connect_ui_failures
+
+    def reset_connect_ui_failures(self) -> None:
+        """Clear the consecutive-failure counter after a healthy flow."""
+        self._connect_ui_failures = 0
 
     def _daily_count(self, action_type: str) -> int:
         today_start = timezone.now().replace(hour=0, minute=0, second=0, microsecond=0)

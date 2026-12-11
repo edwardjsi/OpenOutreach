@@ -1,9 +1,12 @@
 # tests/test_ready_pool.py
-import pytest
+from datetime import timedelta
 from unittest.mock import patch
 
 import numpy as np
+import pytest
+from django.utils import timezone
 
+from crm.models import Deal
 from linkedin.db.deals import set_profile_state
 from linkedin.db.leads import create_enriched_lead, promote_lead_to_deal
 from linkedin.ml.qualifier import BayesianQualifier
@@ -106,6 +109,32 @@ class TestGetReadyCandidate:
     def test_returns_top_ranked(self, fake_session):
         _make_qualified(fake_session, "alice")
         set_profile_state(fake_session, "alice", ProfileState.READY_TO_CONNECT.value)
+
+        scorer = BayesianQualifier(seed=42)
+        scorer.rank_profiles = lambda profiles, **kw: profiles
+
+        result = find_ready_candidate(fake_session, scorer)
+        assert result is not None
+        assert result["public_identifier"] == "alice"
+
+    def test_skips_parked_lead(self, fake_session):
+        _make_qualified(fake_session, "alice")
+        set_profile_state(fake_session, "alice", ProfileState.READY_TO_CONNECT.value)
+        Deal.objects.filter(
+            lead__public_identifier="alice", campaign=fake_session.campaign,
+        ).update(connect_retry_after=timezone.now() + timedelta(hours=1))
+
+        scorer = BayesianQualifier(seed=42)
+        scorer.rank_profiles = lambda profiles, **kw: profiles
+
+        assert find_ready_candidate(fake_session, scorer) is None
+
+    def test_allows_lead_after_park_expires(self, fake_session):
+        _make_qualified(fake_session, "alice")
+        set_profile_state(fake_session, "alice", ProfileState.READY_TO_CONNECT.value)
+        Deal.objects.filter(
+            lead__public_identifier="alice", campaign=fake_session.campaign,
+        ).update(connect_retry_after=timezone.now() - timedelta(minutes=1))
 
         scorer = BayesianQualifier(seed=42)
         scorer.rank_profiles = lambda profiles, **kw: profiles

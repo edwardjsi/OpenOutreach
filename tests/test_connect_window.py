@@ -47,6 +47,16 @@ def test_window_closed_targets_next_day():
     assert delay == pytest.approx(24 * 3600 - 7260, abs=1)
 
 
+def test_next_window_skips_the_current_window():
+    anchor = _anchor()
+    assert scheduler.seconds_until_next_connect_window(now=anchor) == pytest.approx(
+        24 * 3600, abs=1,
+    )
+    assert scheduler.seconds_until_next_connect_window(
+        now=anchor + timedelta(hours=1),
+    ) == pytest.approx(23 * 3600, abs=1)
+
+
 def test_zero_quota_targets_next_day():
     anchor = _anchor()
     assert scheduler.connect_delay_seconds(0, now=anchor) == pytest.approx(

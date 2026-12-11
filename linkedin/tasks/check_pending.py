@@ -14,7 +14,7 @@ from termcolor import colored
 
 from linkedin.db.deals import get_profile_dict_for_public_id, set_profile_state
 from linkedin.enums import ProfileState
-from linkedin.exceptions import SkipProfile
+from linkedin.exceptions import ProfileInaccessibleError, SkipProfile
 
 logger = logging.getLogger(__name__)
 
@@ -55,6 +55,13 @@ def handle_check_pending(task, session, qualifiers):
 
     try:
         new_state = get_connection_status(session, profile)
+    except ProfileInaccessibleError as e:
+        # 403/404: deleted, private, or renamed profile. Close the Deal so
+        # reconcile stops re-seeding this probe every backoff cycle.
+        logger.warning("Profile inaccessible — marking FAILED: %s", e)
+        set_profile_state(session, public_id, ProfileState.FAILED.value,
+                          reason=f"Profile inaccessible: {e}")
+        return
     except SkipProfile as e:
         logger.warning("Skipping %s: %s", public_id, e)
         set_profile_state(session, public_id, ProfileState.FAILED.value)

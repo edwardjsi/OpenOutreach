@@ -250,6 +250,14 @@ def seconds_until_connect_window(
     return _seconds_until_next_window(now, anchor)
 
 
+def seconds_until_next_connect_window(
+    now: datetime.datetime | None = None,
+) -> float:
+    """Seconds until tomorrow's connect window, skipping the current one."""
+    now = now or timezone.now()
+    return _seconds_until_next_window(now, _anchor(now))
+
+
 def _message_window_start(anchor: datetime.datetime) -> datetime.datetime:
     return anchor + timedelta(hours=MESSAGE_WINDOW_START_HOURS)
 

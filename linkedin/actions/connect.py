@@ -30,7 +30,12 @@ SELECTORS = {
         'li:text-is("Connect"), '
         'span[role="button"]:text-is("Connect")'
     ),
-    "send_now": 'button:has-text("Send now"), button[aria-label*="Send without"], button[aria-label*="Send invitation"]',
+    "send_now": (
+        'button:has-text("Send now"), '
+        'button:has-text("Send without a note"), '
+        'button[aria-label*="Send without"], '
+        'button[aria-label*="Send invitation"]'
+    ),
 }
 
 
