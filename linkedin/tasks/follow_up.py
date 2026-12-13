@@ -48,10 +48,11 @@ def handle_follow_up(task, session, qualifiers):
     from crm.models import Deal
     from linkedin.actions.message import send_raw_message
     from linkedin.agents.follow_up import run_follow_up_agent
+    from linkedin.conf import CAMPAIGN_CONFIG
     from linkedin.db.deals import set_profile_state
     from linkedin.db.summaries import materialize_profile_summary_if_missing
     from linkedin.enums import ProfileState
-    from linkedin.tasks.scheduler import enqueue_follow_up
+    from linkedin.tasks.scheduler import connect_phase_active, enqueue_follow_up
 
     payload = task.payload
     public_id = payload["public_id"]
@@ -61,6 +62,20 @@ def handle_follow_up(task, session, qualifiers):
         "[%s] %s %s",
         session.campaign, colored("\u25b6 follow_up", "green", attrs=["bold"]), public_id,
     )
+
+    # Daily order: catchups → connects → follow-ups. While the connect batch
+    # still needs the queue, park the follow-up and re-check shortly. The
+    # connect window closing (or the quota being spent) releases it.
+    if connect_phase_active(session):
+        logger.info(
+            "[%s] follow_up %s: connect phase active — deferring",
+            session.campaign, public_id,
+        )
+        enqueue_follow_up(
+            campaign_id, public_id,
+            delay_seconds=CAMPAIGN_CONFIG["follow_up_connect_phase_recheck_seconds"],
+        )
+        return
 
     # Rate limit check
     if not session.linkedin_profile.can_execute(

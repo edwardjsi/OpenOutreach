@@ -17,6 +17,28 @@ class SearchKeywords(BaseModel):
     keywords: list[str] = Field(description="List of LinkedIn People search queries")
 
 
+# Broad engineering-role surface for the discovery campaign. Seeded by
+# `manage.py seed_search_keywords` and consumed one per search, so discovery
+# does not collapse onto whichever role happened to be in the first keyword.
+ROLE_KEYWORDS = [
+    "software engineer",
+    "software developer",
+    "senior software engineer",
+    "backend developer",
+    "frontend developer",
+    "full stack developer",
+    "java developer",
+    "python developer",
+    "data engineer",
+    "devops engineer",
+    "cloud engineer",
+    "site reliability engineer",
+    "qa automation engineer",
+    "technical lead",
+    "engineering manager",
+]
+
+
 def generate_search_keywords(
     product_docs: str,
     campaign_objective: str,

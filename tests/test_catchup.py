@@ -101,7 +101,9 @@ def test_unknown_event_uses_the_generic_section():
 def test_catchup_scan_runs_after_connect_window():
     anchor = timezone.now().replace(hour=9, minute=0, second=0, microsecond=0)
     scheduler.set_connect_window_anchor(anchor)
-    assert scheduler.catchup_scan_delay_seconds(now=anchor) == 2 * 3600 + 600
+    assert scheduler.catchup_scan_delay_seconds(now=anchor) == (
+        scheduler.CONNECT_WINDOW_HOURS * 3600 + 600
+    )
 
 
 def test_catchup_scan_wraps_to_next_day():
@@ -109,7 +111,7 @@ def test_catchup_scan_wraps_to_next_day():
     scheduler.set_connect_window_anchor(anchor)
     later = anchor + timedelta(hours=3)
     assert scheduler.catchup_scan_delay_seconds(now=later) == pytest.approx(
-        83400,  # next day 11:10 minus today 12:00
+        85200,  # next day 11:40 minus today 12:00
     )
 
 

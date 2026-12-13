@@ -18,7 +18,6 @@ from linkedin.conf import (
     ACTIVE_TIMEZONE,
     CAMPAIGN_CONFIG,
     CATCHUP_PREFLIGHT_DELAY_SECONDS,
-    CATCHUP_PRIORITY_THRESHOLD,
     DAEMON_MAX_RUNTIME_HOURS,
     ENABLE_ACTIVE_HOURS,
     REST_DAYS,
@@ -328,14 +327,14 @@ def log_run_summary(session) -> None:
 
     logger.info(
         colored("Run summary", "cyan", attrs=["bold"])
-        + " — connects %d/%s (target 20–30); Catch Up %d card(s), %d sent",
+        + " — connects %d/%s (daily target); Catch Up %d card(s), %d sent",
         connects, quota if quota is not None else "∞", cards, sent,
     )
-    if connects < 20 and cards < CATCHUP_PRIORITY_THRESHOLD:
+    if quota is not None and connects < quota:
         logger.warning(
-            "Connect target missed: %d < 20 and only %d Catch Up card(s) — "
-            "investigate candidate supply and window timing",
-            connects, cards,
+            "Connect target missed: %d/%s — investigate candidate supply and "
+            "window timing",
+            connects, quota,
         )
 
 
@@ -371,9 +370,12 @@ def run_daemon(session):
     # window reuses the anchor; a restart after it closed re-anchors (the
     # ActionLog daily cap still bounds the batch).
     if scheduler.open_connect_window(session.linkedin_profile):
-        scheduler.align_pending_connects(
-            delay_seconds=0 if scanned else CATCHUP_PREFLIGHT_DELAY_SECONDS,
-        )
+        # A pending Catch Up batch owns the first slot: hold connects until
+        # its last send is due, then let the pump run the daily quota.
+        delay = scheduler.seconds_until_catchup_batch_done()
+        if not scanned:
+            delay = max(delay, CATCHUP_PREFLIGHT_DELAY_SECONDS)
+        scheduler.align_pending_connects(delay_seconds=delay)
 
     # Catch Up owns its own campaign; create it before qualifiers and task
     # seeding so it appears in the campaign list for logs and Admin.

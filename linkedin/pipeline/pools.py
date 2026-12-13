@@ -101,6 +101,8 @@ def qualify_source(session, qualifier: BayesianQualifier) -> Generator[str, None
     can no longer bring in new profiles.
     """
     search = search_source(session)
+    labels_since_search = 0
+    refresh_every = CAMPAIGN_CONFIG.get("search_every_n_labels", 0)
 
     while True:
         candidates = fetch_qualification_candidates(session)
@@ -120,9 +122,19 @@ def qualify_source(session, qualifier: BayesianQualifier) -> Generator[str, None
                 break
             candidates = fetch_qualification_candidates(session)
 
+        # Deliberate broadening: consume one keyword every `refresh_every`
+        # labels even when the pool still scores above the threshold. Without
+        # this the GP keeps cherry-picking one neighbourhood of profiles and
+        # the campaign never sees the rest of the market.
+        if refresh_every and labels_since_search >= refresh_every:
+            if next(search, None) is not None:
+                labels_since_search = 0
+                candidates = fetch_qualification_candidates(session)
+
         result = run_qualification(session, qualifier)
         if result is None:
             return
+        labels_since_search += 1
         yield result
 
 

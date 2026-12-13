@@ -272,14 +272,24 @@ class ActionLog(models.Model):
 
 class TaskQuerySet(models.QuerySet):
     def pending(self):
-        return self.filter(status=Task.Status.PENDING).order_by("scheduled_at")
+        return self.filter(status=Task.Status.PENDING).order_by(
+            "-priority", "scheduled_at",
+        )
 
     def claim_next(self) -> "Task | None":
         return self.pending().filter(scheduled_at__lte=timezone.now()).first()
 
     def seconds_to_next(self) -> float | None:
         """Seconds until the next pending task, or None if queue is empty."""
-        next_task = self.pending().only("scheduled_at").first()
+        # Claim order is priority-first, but sleeping must respect the earliest
+        # due row: a lower-priority task can become due before a high-priority
+        # one and would otherwise be skipped until the higher one is ready.
+        next_task = (
+            self.filter(status=Task.Status.PENDING)
+            .order_by("scheduled_at")
+            .only("scheduled_at")
+            .first()
+        )
         if next_task is None:
             return None
         return max((next_task.scheduled_at - timezone.now()).total_seconds(), 0)
@@ -302,6 +312,9 @@ class Task(models.Model):
 
     task_type = models.CharField(max_length=20, choices=TaskType.choices)
     status = models.CharField(max_length=20, choices=Status.choices, default=Status.PENDING)
+    # Higher wins among tasks that are due at the same moment. The daily order
+    # is Catch Up (50/40) → connect (30) → check_pending (20) → messages (10).
+    priority = models.PositiveSmallIntegerField(default=10)
     scheduled_at = models.DateTimeField()
     payload = models.JSONField(default=dict)
     created_at = models.DateTimeField(auto_now_add=True)
@@ -313,7 +326,7 @@ class Task(models.Model):
     class Meta:
         app_label = "linkedin"
         indexes = [
-            models.Index(fields=["status", "scheduled_at"]),
+            models.Index(fields=["status", "priority", "scheduled_at"]),
         ]
 
     def __str__(self):

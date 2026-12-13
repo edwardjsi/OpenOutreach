@@ -4,13 +4,13 @@ from __future__ import annotations
 
 import logging
 import random
+from datetime import timedelta
 
 from django.utils import timezone
 
 from linkedin.conf import (
     CATCHUP_ENABLED,
     CATCHUP_MAX_ATTEMPTS,
-    CATCHUP_PRIORITY_THRESHOLD,
 )
 from linkedin.enums import ProfileState
 from linkedin.models import ActionLog, DraftedCatchUp
@@ -88,11 +88,12 @@ def handle_catchup_scan(task, session, qualifiers):
     """Daily scan: capture Catch Up cards and queue one send per draft."""
     from linkedin.actions.catchup import scan_catchup_cards
     from linkedin.tasks.scheduler import (
+        align_pending_connects,
         catchup_send_interval_seconds,
         catchup_scan_delay_seconds,
         enqueue_catchup_scan,
         enqueue_send_catchup,
-        push_pending_connects,
+        reanchor_connect_window,
     )
 
     if not CATCHUP_ENABLED:
@@ -129,25 +130,26 @@ def handle_catchup_scan(task, session, qualifiers):
 
         eligible.append(draft)
 
-    # Fit the whole batch before the dedicated message hour starts.
+    # Catch Up owns the first slot of the day. The batch is compressed so it
+    # finishes fast, then the connect window is re-anchored to the end of the
+    # batch so the full daily connect quota still fits.
     spacing = catchup_send_interval_seconds(len(eligible))
     for index, draft in enumerate(eligible):
         enqueue_send_catchup(draft.pk, delay_seconds=_jitter(index * spacing))
     queued = len(eligible)
 
-    priority = queued >= CATCHUP_PRIORITY_THRESHOLD
-    if priority:
-        # Catchups own the first slot: hold connects until the batch is done.
-        push_pending_connects((queued - 1) * spacing + 60)
+    batch_seconds = (queued - 1) * spacing if queued else 0
+    anchor_at = timezone.now() + timedelta(seconds=batch_seconds + 60)
+    reanchor_connect_window(session.linkedin_profile, when=anchor_at)
+    align_pending_connects(now=anchor_at)
 
     logger.info(
         "Catch Up backlog: %d card(s): %s",
         queued, ", ".join(d.name for d in eligible) or "(none)",
     )
     logger.info(
-        "Catch Up scan: %d card(s), %d send(s) queued — %s",
-        len(cards), queued,
-        "catchups first" if priority else "below threshold, connects first",
+        "Catch Up scan: %d card(s), %d send(s) queued — batch done in ~%dm, then connects",
+        len(cards), queued, int(batch_seconds // 60),
     )
     enqueue_catchup_scan(delay_seconds=catchup_scan_delay_seconds())
 

@@ -36,8 +36,10 @@ from django.utils import timezone
 
 from linkedin.conf import (
     CAMPAIGN_CONFIG,
+    CATCHUP_BATCH_MAX_SECONDS,
     CATCHUP_MAX_ATTEMPTS,
     CATCHUP_SCAN_DELAY_SECONDS,
+    CATCHUP_SEND_MAX_INTERVAL_SECONDS,
     CATCHUP_SEND_MIN_INTERVAL_SECONDS,
     CONNECT_WINDOW_HOURS,
     CONNECT_WINDOW_JITTER,
@@ -47,9 +49,24 @@ from linkedin.conf import (
     MESSAGE_WINDOW_START_HOURS,
 )
 from linkedin.enums import ProfileState
-from linkedin.models import Campaign, DraftedCatchUp, Task
+from linkedin.models import ActionLog, Campaign, DraftedCatchUp, Task
 
 logger = logging.getLogger(__name__)
+
+# Claim order for tasks that are due at the same moment. Catch Up owns the
+# first slot of the day, then the connect batch, then follow-ups.
+TASK_PRIORITIES = {
+    Task.TaskType.CATCHUP_SCAN: 50,
+    Task.TaskType.SEND_CATCHUP: 40,
+    Task.TaskType.CONNECT: 30,
+    Task.TaskType.CHECK_PENDING: 20,
+    Task.TaskType.SEND_INTRO: 10,
+    Task.TaskType.FOLLOW_UP: 10,
+}
+
+
+def _priority_for(task_type: "Task.TaskType") -> int:
+    return TASK_PRIORITIES.get(task_type, 10)
 
 
 # ── Low-level enqueue ─────────────────────────────────────────────────
@@ -79,6 +96,8 @@ def _insert_task(
 
     Task.objects.create(
         task_type=task_type,
+        status=Task.Status.PENDING,
+        priority=_priority_for(task_type),
         scheduled_at=timezone.now() + timedelta(seconds=delay_seconds),
         payload=payload,
     )
@@ -216,6 +235,59 @@ def open_connect_window(
     profile.save(update_fields=["connect_window_anchor"])
     set_connect_window_anchor(now)
     return True
+
+
+def reanchor_connect_window(
+    profile,
+    when: datetime.datetime | None = None,
+) -> datetime.datetime:
+    """Move today's connect window to *when*, unconditionally.
+
+    The Catch Up scan uses this after queueing its batch: catchups own the
+    first slot, so the connect quota starts when the send batch ends instead
+    of when the daemon started. The ActionLog daily cap still bounds the
+    batch, so a re-anchor cannot exceed the quota.
+    """
+    now = when or timezone.now()
+    profile.connect_window_anchor = now
+    profile.save(update_fields=["connect_window_anchor"])
+    set_connect_window_anchor(now)
+    logger.info("Connect window re-anchored to %s", now)
+    return now
+
+
+def seconds_until_catchup_batch_done(now: datetime.datetime | None = None) -> float:
+    """Seconds until the last scheduled Catch Up send, plus 30s for the send."""
+    now = now or timezone.now()
+    last = (
+        Task.objects.filter(
+            task_type=Task.TaskType.SEND_CATCHUP,
+            status=Task.Status.PENDING,
+        )
+        .order_by("-scheduled_at")
+        .values_list("scheduled_at", flat=True)
+        .first()
+    )
+    if last is None:
+        return 0.0
+    return max((last - now).total_seconds() + 30, 0.0)
+
+
+def connect_phase_active(session) -> bool:
+    """True while the daily connect batch still needs the queue.
+
+    The queue is single-threaded. Follow-ups are deferred until the connect
+    quota is spent or the window closes, which gives the requested daily
+    order: catchups → connects → follow-ups.
+    """
+    if session.linkedin_profile.remaining_quota(ActionLog.ActionType.CONNECT) <= 0:
+        return False
+    if seconds_until_connect_window() > 0:
+        return False
+    return Task.objects.filter(
+        task_type=Task.TaskType.CONNECT,
+        status=Task.Status.PENDING,
+    ).exists()
 
 
 def _anchor(now: datetime.datetime) -> datetime.datetime:
@@ -357,19 +429,6 @@ def align_pending_connects(
     ).update(scheduled_at=target)
 
 
-def push_pending_connects(
-    delay_seconds: float,
-    now: datetime.datetime | None = None,
-) -> int:
-    """Push every pending connect task behind a Catch Up batch."""
-    now = now or timezone.now()
-    target = now + timedelta(seconds=max(delay_seconds, 0))
-    return Task.objects.filter(
-        task_type=Task.TaskType.CONNECT,
-        status=Task.Status.PENDING,
-    ).update(scheduled_at=target)
-
-
 def catchup_scan_delay_seconds(
     now: datetime.datetime | None = None,
 ) -> float:
@@ -390,14 +449,24 @@ def catchup_scan_delay_seconds(
 
 
 def catchup_send_interval_seconds(count, now=None) -> float:
-    """Spacing that fits *count* Catch Up sends before the message window."""
+    """Spacing for *count* Catch Up sends so the batch finishes before connects.
+
+    The batch is compressed on purpose: catchups own the first slot of the day
+    and the connect quota must still fit afterwards. Spacing never drops below
+    the one-minute floor, never exceeds the three-minute cap, and the whole
+    batch is also capped at CATCHUP_BATCH_MAX_SECONDS.
+    """
     now = now or timezone.now()
-    anchor = _anchor(now)
-    deadline = _message_window_start(anchor) - timedelta(seconds=60)
-    available = max((deadline - now).total_seconds(), 0.0)
     if count <= 0:
         return 0.0
-    return max(CATCHUP_SEND_MIN_INTERVAL_SECONDS, available / count)
+    available = min(
+        max((_message_window_start(_anchor(now)) - now).total_seconds(), 0.0),
+        CATCHUP_BATCH_MAX_SECONDS,
+    )
+    return max(
+        CATCHUP_SEND_MIN_INTERVAL_SECONDS,
+        min(available / count, CATCHUP_SEND_MAX_INTERVAL_SECONDS),
+    )
 
 
 def catchup_scan_ran_today(now: datetime.datetime | None = None) -> bool:
@@ -498,11 +567,17 @@ def drop_sequence_connect_tasks(campaigns) -> int:
 
 
 def _seed_connect_tasks(session) -> None:
-    """Ensure every regular campaign has a pending connect task."""
+    """Ensure every regular campaign has a pending connect task.
+
+    On a Catch Up day the task is held until the send batch finishes: the
+    catchup batch owns the first slot, and a connect claim would otherwise
+    slip into the gaps between sends.
+    """
+    delay = seconds_until_catchup_batch_done()
     for campaign in session.campaigns:
         if campaign.kind == Campaign.Kind.SEQUENCE:
             continue
-        enqueue_connect(campaign.pk, delay_seconds=0)
+        enqueue_connect(campaign.pk, delay_seconds=delay)
 
 
 def _seed_deal_tasks(session) -> None:

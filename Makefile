@@ -10,11 +10,11 @@ install: ## install all Python dependencies (local dev)
 
 setup: install ## install deps + Playwright browsers + migrate + bootstrap CRM
 	playwright install --with-deps chromium
-	python manage.py migrate --no-input
-	python manage.py setup_crm
+	.venv/bin/python manage.py migrate --no-input
+	.venv/bin/python manage.py setup_crm
 
 run: ## run the daemon
-	python manage.py rundaemon
+	.venv/bin/python manage.py rundaemon
 
 test: ## run the test suite
 	.venv/bin/pytest
@@ -25,9 +25,9 @@ worklog: ## write docs/<YYYY-MM-DD>-work-log.md for today (git churn + automatio
 admin: ## start the Django Admin web server
 	@echo ""
 	@echo "  Django Admin: http://localhost:8000/admin/"
-	@echo "  No superuser yet? Run: python manage.py createsuperuser"
+	@echo "  No superuser yet? Run: .venv/bin/python manage.py createsuperuser"
 	@echo ""
-	python manage.py runserver
+	.venv/bin/python manage.py runserver
 
 # Docker targets
 logs: ## follow the logs of the service

@@ -5,6 +5,7 @@ from typing import Dict, Any
 from urllib.parse import urlparse, parse_qs, urlencode
 
 from linkedin.browser.nav import goto_page, human_type, extract_in_urls
+from linkedin.conf import SEARCH_GEO_URN
 from linkedin.db.leads import discover_and_enrich
 
 logger = logging.getLogger(__name__)
@@ -66,10 +67,17 @@ def visit_profile(session: "AccountSession", profile: Dict[str, Any]):
 
 
 def _initiate_search(session: "AccountSession", keyword: str):
-    """Navigate directly to LinkedIn People search results for *keyword*."""
+    """Navigate directly to LinkedIn People search results for *keyword*.
+
+    Results are restricted to ``SEARCH_GEO_URN`` (India) — keyword search is
+    global otherwise, and every foreign profile the LLM has to reject costs a
+    qualification call.
+    """
     page = session.page
-    params = urlencode({"keywords": keyword, "origin": "GLOBAL_SEARCH_HEADER"})
-    url = f"https://www.linkedin.com/search/results/people/?{params}"
+    params = {"keywords": keyword, "origin": "GLOBAL_SEARCH_HEADER"}
+    if SEARCH_GEO_URN:
+        params["geoUrn"] = SEARCH_GEO_URN
+    url = f"https://www.linkedin.com/search/results/people/?{urlencode(params)}"
 
     goto_page(
         session,

@@ -487,15 +487,15 @@ def test_message_delay_splits_the_hour():
     assert 102 <= delay <= 120  # 3600s / 30, downward jitter
 
 
-def test_catchup_spacing_uses_floor_for_large_batches():
+def test_catchup_spacing_compresses_the_batch():
     anchor = timezone.now().replace(microsecond=0)
     scheduler.set_connect_window_anchor(anchor)
     now = anchor + timedelta(hours=2, minutes=10)
-    assert scheduler.catchup_send_interval_seconds(10, now=now) == pytest.approx(
-        294, abs=1,
-    )
-    # A 100-card batch cannot fit the 50 minutes before the message window;
-    # it falls back to the one-minute floor and spills into the next hour.
+    # The batch is capped at CATCHUP_SEND_MAX_INTERVAL_SECONDS so catchups
+    # finish before the connect window opens.
+    assert scheduler.catchup_send_interval_seconds(10, now=now) == 180
+    # A 100-card batch cannot fit the 45-minute batch cap; it falls back to
+    # the one-minute floor.
     assert scheduler.catchup_send_interval_seconds(100, now=now) == 60
 
 
