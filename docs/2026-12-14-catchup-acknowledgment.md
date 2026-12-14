@@ -72,6 +72,13 @@ The opt-out rule still blocks follow-up, sequence, intro, and connect outreach
 through `send_raw_message`; Catch Up uses its own `send_catchup_message` path for
 this greeting-only exception.
 
+## Log countdown
+
+`ColoredFormatter` now appends a daemon-stop countdown (`[HH:MM:SS left]`) after
+the IST timestamp on every log line; `run_daemon` wires the deadline from
+`RuntimeLimit.remaining()`, and the suffix is omitted when
+`DAEMON_MAX_RUNTIME_HOURS` is `None`.
+
 ## Verification
 
 - `pytest tests/test_catchup.py -q` — 39 passed.

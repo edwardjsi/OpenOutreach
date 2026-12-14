@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import logging
 import sys
+import time
 from datetime import datetime, timedelta, timezone
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
@@ -55,8 +56,25 @@ _LEVEL_LABELS = {
 }
 
 
+_runtime_deadline_epoch: float | None = None
+
+
+def set_runtime_countdown(seconds: float | None) -> None:
+    """Show a daemon-stop countdown in every log line (``None`` disables it)."""
+    global _runtime_deadline_epoch
+    if seconds is None or seconds == float("inf"):
+        _runtime_deadline_epoch = None
+    else:
+        _runtime_deadline_epoch = time.time() + max(seconds, 0.0)
+
+
+def clear_runtime_countdown() -> None:
+    """Remove the daemon-stop countdown from the log prefix."""
+    set_runtime_countdown(None)
+
+
 class ColoredFormatter(logging.Formatter):
-    """Compact colored formatter: ``[LVL] YYYY-MM-DD HH:MM:SS IST message``."""
+    """Compact colored formatter: ``[LVL] YYYY-MM-DD HH:MM:SS IST [HH:MM:SS left] message``."""
 
     @staticmethod
     def _timestamp(record: logging.LogRecord) -> str:
@@ -64,12 +82,24 @@ class ColoredFormatter(logging.Formatter):
             "%Y-%m-%d %H:%M:%S IST",
         )
 
+    @staticmethod
+    def _countdown(record: logging.LogRecord) -> str:
+        if _runtime_deadline_epoch is None:
+            return ""
+        remaining = max(int(_runtime_deadline_epoch - record.created), 0)
+        hours, rest = divmod(remaining, 3600)
+        minutes, seconds = divmod(rest, 60)
+        return f" [{hours:02d}:{minutes:02d}:{seconds:02d} left]"
+
     def format(self, record: logging.LogRecord) -> str:
         msg = super().format(record)
         color, attrs = _LEVEL_COLORS.get(record.levelno, (None, []))
         label = _LEVEL_LABELS.get(record.levelno, "???")
         prefix = colored(f"[{label}]", color, attrs=attrs) if color else f"[{label}]"
-        return f"{prefix} {self._timestamp(record)} {msg}"
+        return (
+            f"{prefix} {self._timestamp(record)}"
+            f"{self._countdown(record)} {msg}"
+        )
 
 
 # ── Public API ──────────────────────────────────────────────────────

@@ -342,8 +342,14 @@ def run_daemon(session):
     from linkedin.models import Campaign
     from linkedin.tasks import scheduler
 
+    from linkedin.logging import set_runtime_countdown
+
     cfg = CAMPAIGN_CONFIG
     runtime = RuntimeLimit(DAEMON_MAX_RUNTIME_HOURS)
+    remaining = runtime.remaining()
+    set_runtime_countdown(
+        None if remaining == float("inf") else remaining,
+    )
 
     # Clear opt-outs first: scan stored inbound messages so no catch-up,
     # connect, or sequence task can contact a lead who already asked not to be
