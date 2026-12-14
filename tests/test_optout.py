@@ -207,22 +207,6 @@ def test_gp_labels_skip_opted_out_deal(fake_session):
 
 
 @pytest.mark.django_db
-def test_catchup_skips_opted_out_lead(fake_session):
-    from linkedin.tasks.catchup import _should_skip
-
-    lead = _make_lead(fake_session, "carol")
-    Deal.objects.create(
-        lead=lead,
-        campaign=fake_session.campaign,
-        state=ProfileState.FAILED,
-    )
-    assert _should_skip(lead.public_identifier) is False
-
-    mark_finance_optout(lead)
-    assert _should_skip(lead.public_identifier) is True
-
-
-@pytest.mark.django_db
 def test_chat_sync_hook_marks_optout(fake_session):
     from linkedin.db.chat import _maybe_mark_finance_optout
 
@@ -263,8 +247,8 @@ def test_command_scan_and_apply(fake_session):
 
 
 @pytest.mark.django_db
-def test_catchup_send_never_contacts_opted_out_lead(fake_session):
-    """Opt-out wins even when the lead is engaged in another campaign."""
+def test_catchup_send_wishes_opted_out_lead_without_sequence(fake_session):
+    """Opted-out leads get the event wish + referral line, no survey or sequence."""
     from unittest.mock import patch
 
     from django.utils import timezone
@@ -298,8 +282,16 @@ def test_catchup_send_never_contacts_opted_out_lead(fake_session):
         handle_send_catchup(task, fake_session, {})
 
     draft.refresh_from_db()
-    assert draft.status == DraftedCatchUp.Status.SKIPPED
-    send.assert_not_called()
+    assert draft.status == DraftedCatchUp.Status.SENT
+    send.assert_called_once()
+    message = send.call_args.args[2]
+    assert message.startswith("Happy birthday!")
+    assert "pass my name along" in message
+    assert "15-question" not in message
+    assert not Deal.objects.filter(
+        lead__public_identifier="frank",
+        campaign__name="Catch Up",
+    ).exists()
 
 
 @pytest.mark.parametrize(

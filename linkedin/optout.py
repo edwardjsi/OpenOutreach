@@ -2,8 +2,10 @@
 """Permanent finance opt-out.
 
 A lead who explicitly says they do not want to discuss personal finance must
-never receive finance outreach again. Detection runs on newly synced inbound
-messages; the flag lives on ``Lead`` so every send path can check it cheaply.
+never receive finance follow-up, sequence, or connect outreach again; Catch Up
+still sends a greeting-only event wish plus a light referral line (no survey, no
+sequence). Detection runs on newly synced inbound messages; the flag lives on
+``Lead`` so every send path can check it cheaply.
 """
 from __future__ import annotations
 

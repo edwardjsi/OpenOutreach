@@ -29,6 +29,13 @@ CATCHUP_ACK_REMINDER = (
     "It's worth a serious look when you get a few minutes — want me to send it over?"
 )
 
+# Opted-out leads get the event wish only; no survey nudge, no sequence.
+CATCHUP_OPTOUT_REFERRAL = (
+    "Small note: if someone you know is looking for a plain-English second "
+    "opinion on their retirement planning, feel free to pass my name along "
+    "— no pressure at all."
+)
+
 
 def get_catchup_campaign(session):
     """Return this user's Catch Up campaign, creating it if needed."""
@@ -99,24 +106,12 @@ def _pending_or_recent_draft(profile_url: str, event_type: str):
     )
 
 
-def _should_skip(public_id: str) -> bool:
-    """True when the lead must not receive a Catch Up message.
-
-    A finance opt-out is absolute. A lead already in an active Catch Up
-    sequence is not skipped: a second event is sent as an acknowledgment
-    without modifying the running sequence (see ``handle_send_catchup``).
-    Leads engaged in other campaigns are allowed: the card is a light-touch
-    greeting and should not be withheld just because another campaign is
-    already running for that person.
-
-    Lead.disqualified is deliberately not consulted: it is set when a
-    connection request could not be sent, which says nothing about whether the
-    person can be messaged. A Catch Up card only exists for someone who is
-    already reachable.
-    """
-    from linkedin.optout import is_finance_opted_out
-
-    return is_finance_opted_out(public_id)
+def _opted_out_greeting(draft) -> str:
+    """Card wish plus a light referral line; no survey reminder."""
+    wish = draft.draft_text.strip()
+    if not wish:
+        return CATCHUP_OPTOUT_REFERRAL
+    return f"{wish}\n\n{CATCHUP_OPTOUT_REFERRAL}"
 
 
 def _jitter(seconds: float) -> float:
@@ -157,7 +152,7 @@ def handle_catchup_scan(task, session, qualifiers):
     eligible = []
     for card in cards:
         public_id = url_to_public_id(card["profile_url"])
-        if not public_id or _should_skip(public_id):
+        if not public_id:
             continue
 
         draft = _pending_or_recent_draft(
@@ -214,6 +209,7 @@ def handle_send_catchup(task, session, qualifiers):
     """
     from crm.models import Deal, Lead
     from linkedin.actions.catchup import send_catchup_message
+    from linkedin.optout import is_finance_opted_out
     from linkedin.tasks.scheduler import enqueue_send_catchup, on_deal_state_entered
 
     if not CATCHUP_ENABLED:
@@ -231,11 +227,7 @@ def handle_send_catchup(task, session, qualifiers):
         draft.save(update_fields=["status"])
         return
 
-    if _should_skip(public_id):
-        draft.status = DraftedCatchUp.Status.SKIPPED
-        draft.save(update_fields=["status"])
-        logger.info("Catch Up: skipped %s (finance opt-out)", draft.name)
-        return
+    opted_out = is_finance_opted_out(public_id)
 
     campaign = get_catchup_campaign(session)
     session.campaign = campaign
@@ -247,11 +239,12 @@ def handle_send_catchup(task, session, qualifiers):
         return
 
     active_deal = _active_catchup_deal(public_id)
-    message = (
-        _acknowledgment_message(draft)
-        if active_deal is not None
-        else draft.draft_text
-    )
+    if opted_out:
+        message = _opted_out_greeting(draft)
+    elif active_deal is not None:
+        message = _acknowledgment_message(draft)
+    else:
+        message = draft.draft_text
 
     try:
         send_catchup_message(session, draft.name, message)
@@ -273,6 +266,14 @@ def handle_send_catchup(task, session, qualifiers):
     draft.sent_at = now
     draft.attempts += 1
     draft.save(update_fields=["status", "sent_at", "attempts"])
+
+    if opted_out:
+        session.linkedin_profile.record_action(ActionLog.ActionType.FOLLOW_UP, campaign)
+        logger.info(
+            "Catch Up: wished %s (%s) — opted out, greeting only",
+            draft.name, draft.event_type,
+        )
+        return
 
     if active_deal is not None:
         session.linkedin_profile.record_action(ActionLog.ActionType.FOLLOW_UP, campaign)

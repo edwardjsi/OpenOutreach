@@ -16,11 +16,12 @@ self-assessment, without disturbing the running sequence.
 
 - **Model / migration**: removed `unique=True` from `DraftedCatchUp.profile_url`
   (`linkedin/migrations/0016_drop_catchup_profile_url_unique.py`).
-- **Scan** (`linkedin/tasks/catchup.py`): skips only finance opt-outs. Drafts
-  are deduped per `(profile_url, event_type)`: a PENDING row is reused for
-  retries, and a recent SENT/SKIPPED/FAILED row suppresses the same lingering
-  card for `CATCHUP_EVENT_DEDUPE_DAYS` (30, `linkedin/conf.py`). Older rows are
-  treated as a new occurrence (e.g. next year's birthday).
+- **Scan** (`linkedin/tasks/catchup.py`): captures every card with a profile URL
+  (no lead-level skip; opted-out leads are included). Drafts are deduped per
+  `(profile_url, event_type)`: a PENDING row is reused for retries, and a recent
+  SENT/SKIPPED/FAILED row suppresses the same lingering card for
+  `CATCHUP_EVENT_DEDUPE_DAYS` (30, `linkedin/conf.py`). Older rows are treated as
+  a new occurrence (e.g. next year's birthday).
 - **Card capture** (`linkedin/actions/catchup.py`): the `seen` set is keyed by
   `(profile_url, event_type)` so two different cards for the same person in one
   scan are both captured.
@@ -38,7 +39,27 @@ self-assessment, without disturbing the running sequence.
   coverage for the acknowledgment path, terminal restart, second-event scan, and
   same-event cooldown.
 
+## Opted-out leads
+
+Opted-out leads are no longer skipped at scan or send. On a future event card,
+`handle_send_catchup` sends the card's wish plus `CATCHUP_OPTOUT_REFERRAL` (a
+light referral line: pass my name along, no pressure), records the FOLLOW_UP
+action, and marks the draft SENT. No survey reminder, no Deal, and no sequence
+are created for them.
+
+Example (opted-out lead, birthday card):
+
+```
+Happy birthday!
+
+Small note: if someone you know is looking for a plain-English second opinion on their retirement planning, feel free to pass my name along — no pressure at all.
+```
+
+The opt-out rule still blocks follow-up, sequence, intro, and connect outreach
+through `send_raw_message`; Catch Up uses its own `send_catchup_message` path for
+this greeting-only exception.
+
 ## Verification
 
-- `pytest tests/test_catchup.py -q` — 38 passed.
-- `pytest tests/test_optout.py tests/test_sequence_campaign.py -q` — 78 passed.
+- `pytest tests/test_catchup.py -q` — 36 passed.
+- `pytest tests/test_optout.py -q` — 48 passed.

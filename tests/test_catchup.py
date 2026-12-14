@@ -15,7 +15,6 @@ from linkedin.models import ActionLog, Campaign, DraftedCatchUp, Task
 from linkedin.tasks import scheduler
 from linkedin.tasks.catchup import (
     CATCHUP_CAMPAIGN_NAME,
-    _should_skip,
     handle_catchup_scan,
     handle_send_catchup,
 )
@@ -450,49 +449,35 @@ def test_send_proceeds_for_lead_engaged_in_another_campaign(fake_session):
 
 
 @pytest.mark.django_db
-def test_skip_ignores_disqualified_connect_flag():
-    """``Lead.disqualified`` marks the connect path, not messageability."""
+def test_scan_queues_event_for_opted_out_lead(fake_session):
+    """Opted-out leads still get a card draft so they can be wished."""
     Lead.objects.create(
-        public_identifier="unreachable",
-        linkedin_url="https://www.linkedin.com/in/unreachable/",
-        disqualified=True,
+        public_identifier="frank",
+        linkedin_url="https://www.linkedin.com/in/frank/",
+        finance_opt_out=True,
     )
-    assert _should_skip("unreachable") is False
+    cards = [{
+        "name": "Frank",
+        "profile_url": "https://www.linkedin.com/in/frank/",
+        "draft_text": "Happy birthday!",
+        "event_type": "Happy Birthday",
+    }]
+    task = Task.objects.create(
+        task_type=Task.TaskType.CATCHUP_SCAN,
+        payload={},
+        scheduled_at=timezone.now(),
+    )
+    task.mark_running()
 
+    with patch("linkedin.actions.catchup.scan_catchup_cards", return_value=cards):
+        handle_catchup_scan(task, fake_session, {})
 
-@pytest.mark.django_db
-def test_skip_allows_lead_already_in_catchup_sequence():
-    """An active Catch Up sequence no longer blocks a new event card."""
-    catchup, _ = Campaign.objects.get_or_create(
-        name=CATCHUP_CAMPAIGN_NAME,
-        defaults={"kind": Campaign.Kind.SEQUENCE},
-    )
-    lead = Lead.objects.create(
-        public_identifier="engaged",
-        linkedin_url="https://www.linkedin.com/in/engaged/",
-    )
-    Deal.objects.create(
-        lead=lead,
-        campaign=catchup,
-        state="Connected",
-        profile_summary={},
-    )
-    assert _should_skip("engaged") is False
-
-
-@pytest.mark.django_db
-def test_skip_allows_lead_engaged_in_another_campaign(fake_session):
-    lead = Lead.objects.create(
-        public_identifier="engaged",
-        linkedin_url="https://www.linkedin.com/in/engaged/",
-    )
-    Deal.objects.create(
-        lead=lead,
-        campaign=fake_session.campaign,
-        state="Connected",
-        profile_summary={},
-    )
-    assert _should_skip("engaged") is False
+    draft = DraftedCatchUp.objects.get()
+    assert draft.status == DraftedCatchUp.Status.PENDING
+    assert Task.objects.filter(
+        task_type=Task.TaskType.SEND_CATCHUP,
+        payload__draft_id=draft.pk,
+    ).exists()
 
 
 def _catchup_deal(session, days_since_send=3):
