@@ -110,6 +110,7 @@ CATCHUP_SEND_MIN_INTERVAL_SECONDS = 60    # floor when spreading a batch
 CATCHUP_SEND_MAX_INTERVAL_SECONDS = 180   # cap so the batch cannot run for hours
 CATCHUP_BATCH_MAX_SECONDS = 2700          # whole batch target: 45 minutes
 CATCHUP_MAX_ATTEMPTS = 3
+CATCHUP_EVENT_DEDUPE_DAYS = 30            # suppress a lingering card for the same event
 CATCHUP_PREFLIGHT_DELAY_SECONDS = 120     # connect start offset while the scan runs
 
 # ----------------------------------------------------------------------

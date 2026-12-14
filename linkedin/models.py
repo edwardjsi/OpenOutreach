@@ -356,7 +356,7 @@ class DraftedCatchUp(models.Model):
         SKIPPED = "skipped"
         FAILED = "failed"
 
-    profile_url = models.URLField(max_length=500, unique=True)
+    profile_url = models.URLField(max_length=500)
     name = models.CharField(max_length=200)
     event_type = models.CharField(max_length=100)
     draft_text = models.TextField()

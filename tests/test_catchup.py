@@ -185,6 +185,75 @@ def test_scan_creates_drafts_and_send_tasks(fake_session):
 
 
 @pytest.mark.django_db
+def test_scan_queues_second_event_for_active_catchup_lead(fake_session):
+    catchup, _ = Campaign.objects.get_or_create(
+        name=CATCHUP_CAMPAIGN_NAME,
+        defaults={"kind": Campaign.Kind.SEQUENCE},
+    )
+    lead = Lead.objects.create(
+        public_identifier="alice",
+        linkedin_url="https://www.linkedin.com/in/alice/",
+    )
+    Deal.objects.create(
+        lead=lead,
+        campaign=catchup,
+        state="Connected",
+        profile_summary={"seq_event_type": "Happy Birthday"},
+    )
+    cards = [{
+        "name": "Alice Smith",
+        "profile_url": "https://www.linkedin.com/in/alice/",
+        "draft_text": "Congrats on your work anniversary!",
+        "event_type": "Work Anniversary",
+    }]
+    task = Task.objects.create(
+        task_type=Task.TaskType.CATCHUP_SCAN,
+        payload={},
+        scheduled_at=timezone.now(),
+    )
+    task.mark_running()
+
+    with patch("linkedin.actions.catchup.scan_catchup_cards", return_value=cards):
+        handle_catchup_scan(task, fake_session, {})
+
+    draft = DraftedCatchUp.objects.get()
+    assert draft.event_type == "Work Anniversary"
+    assert Task.objects.filter(
+        task_type=Task.TaskType.SEND_CATCHUP,
+        payload__draft_id=draft.pk,
+    ).exists()
+
+
+@pytest.mark.django_db
+def test_scan_does_not_recreate_recent_same_event(fake_session):
+    DraftedCatchUp.objects.create(
+        profile_url="https://www.linkedin.com/in/alice/",
+        name="Alice Smith",
+        event_type="Happy Birthday",
+        draft_text="Happy birthday!",
+        status=DraftedCatchUp.Status.SENT,
+    )
+    cards = [{
+        "name": "Alice Smith",
+        "profile_url": "https://www.linkedin.com/in/alice/",
+        "draft_text": "Happy birthday!",
+        "event_type": "Happy Birthday",
+    }]
+    task = Task.objects.create(
+        task_type=Task.TaskType.CATCHUP_SCAN,
+        payload={},
+        scheduled_at=timezone.now(),
+    )
+    task.mark_running()
+
+    with patch("linkedin.actions.catchup.scan_catchup_cards", return_value=cards):
+        handle_catchup_scan(task, fake_session, {})
+
+    assert DraftedCatchUp.objects.count() == 1
+    assert not Task.objects.filter(task_type=Task.TaskType.SEND_CATCHUP).exists()
+
+
+@pytest.mark.django_db
 def test_send_creates_connected_deal_and_follow_up(fake_session):
     draft = DraftedCatchUp.objects.create(
         profile_url="https://www.linkedin.com/in/alice/",
@@ -227,7 +296,8 @@ def test_send_creates_connected_deal_and_follow_up(fake_session):
 
 
 @pytest.mark.django_db
-def test_send_skips_lead_already_in_catchup(fake_session):
+def test_send_acknowledges_new_event_during_active_sequence(fake_session):
+    """A second event sends its card text but leaves the running sequence alone."""
     catchup, _ = Campaign.objects.get_or_create(
         name=CATCHUP_CAMPAIGN_NAME,
         defaults={
@@ -239,17 +309,23 @@ def test_send_skips_lead_already_in_catchup(fake_session):
         public_identifier="alice",
         linkedin_url="https://www.linkedin.com/in/alice/",
     )
-    Deal.objects.create(
+    existing_summary = {
+        "seq_event_type": "Happy Birthday",
+        "seq_name": "Alice Smith",
+        "seq_started_at": (timezone.now() - timedelta(days=7)).isoformat(),
+        "seq_msg_index": 2,
+    }
+    deal = Deal.objects.create(
         lead=lead,
         campaign=catchup,
         state="Connected",
-        profile_summary={},
+        profile_summary=dict(existing_summary),
     )
     draft = DraftedCatchUp.objects.create(
         profile_url="https://www.linkedin.com/in/alice/",
         name="Alice Smith",
-        event_type="Happy Birthday",
-        draft_text="Happy birthday!",
+        event_type="Work Anniversary",
+        draft_text="Congrats on your work anniversary!",
     )
     task = Task.objects.create(
         task_type=Task.TaskType.SEND_CATCHUP,
@@ -263,8 +339,75 @@ def test_send_skips_lead_already_in_catchup(fake_session):
         handle_send_catchup(task, fake_session, {})
 
     draft.refresh_from_db()
-    assert draft.status == DraftedCatchUp.Status.SKIPPED
-    send.assert_not_called()
+    assert draft.status == DraftedCatchUp.Status.SENT
+    send.assert_called_once()
+    args = send.call_args.args
+    assert args[0] is fake_session
+    assert args[1] == "Alice Smith"
+    assert args[2].startswith("Congrats on your work anniversary!")
+    assert "15-question self-assessment" in args[2]
+    assert "serious look" in args[2]
+    deal.refresh_from_db()
+    assert deal.state == "Connected"
+    assert deal.profile_summary == existing_summary
+    assert Deal.objects.filter(campaign=catchup, lead=lead).count() == 1
+    assert not Task.objects.filter(
+        task_type=Task.TaskType.FOLLOW_UP,
+        payload__public_id="alice",
+    ).exists()
+
+
+@pytest.mark.django_db
+def test_send_new_event_after_completed_sequence_starts_fresh(fake_session):
+    catchup, _ = Campaign.objects.get_or_create(
+        name=CATCHUP_CAMPAIGN_NAME,
+        defaults={
+            "kind": Campaign.Kind.SEQUENCE,
+            "sequence_file": "catchup_messages.md",
+        },
+    )
+    lead = Lead.objects.create(
+        public_identifier="alice",
+        linkedin_url="https://www.linkedin.com/in/alice/",
+    )
+    deal = Deal.objects.create(
+        lead=lead,
+        campaign=catchup,
+        state="Completed",
+        outcome="unresponsive",
+        reason="Sequence exhausted",
+        profile_summary={
+            "seq_event_type": "Happy Birthday",
+            "seq_name": "Alice Smith",
+            "seq_started_at": (timezone.now() - timedelta(days=50)).isoformat(),
+            "seq_msg_index": 6,
+        },
+    )
+    draft = DraftedCatchUp.objects.create(
+        profile_url="https://www.linkedin.com/in/alice/",
+        name="Alice Smith",
+        event_type="Work Anniversary",
+        draft_text="Congrats on your work anniversary!",
+    )
+    task = Task.objects.create(
+        task_type=Task.TaskType.SEND_CATCHUP,
+        payload={"draft_id": draft.pk},
+        scheduled_at=timezone.now(),
+    )
+
+    with patch(
+        "linkedin.actions.catchup.send_catchup_message", return_value=True,
+    ):
+        handle_send_catchup(task, fake_session, {})
+
+    draft.refresh_from_db()
+    assert draft.status == DraftedCatchUp.Status.SENT
+    deal.refresh_from_db()
+    assert deal.state == "Connected"
+    assert deal.outcome == ""
+    assert deal.reason == ""
+    assert deal.profile_summary["seq_event_type"] == "Work Anniversary"
+    assert deal.profile_summary["seq_msg_index"] == 0
 
 
 @pytest.mark.django_db
@@ -318,7 +461,8 @@ def test_skip_ignores_disqualified_connect_flag():
 
 
 @pytest.mark.django_db
-def test_skip_blocks_lead_already_in_catchup():
+def test_skip_allows_lead_already_in_catchup_sequence():
+    """An active Catch Up sequence no longer blocks a new event card."""
     catchup, _ = Campaign.objects.get_or_create(
         name=CATCHUP_CAMPAIGN_NAME,
         defaults={"kind": Campaign.Kind.SEQUENCE},
@@ -333,7 +477,7 @@ def test_skip_blocks_lead_already_in_catchup():
         state="Connected",
         profile_summary={},
     )
-    assert _should_skip("engaged") is True
+    assert _should_skip("engaged") is False
 
 
 @pytest.mark.django_db

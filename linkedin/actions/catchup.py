@@ -273,7 +273,7 @@ def scan_catchup_cards(session) -> list[dict]:
     page = session.page
 
     cards: list[dict] = []
-    seen: set[str] = set()
+    seen: set[tuple[str, str]] = set()
     button_count = _load_all_cards(page)
     logger.info("Catch Up: found %d message button(s)", button_count)
 
@@ -289,9 +289,6 @@ def scan_catchup_cards(session) -> list[dict]:
             if not profile_url:
                 logger.debug("Catch Up card %d skipped: no profile link", index)
                 continue
-            if profile_url in seen:
-                continue
-
             if not draft_text:
                 draft_text = _read_draft_from_dialog(page, button)
             if not draft_text:
@@ -301,12 +298,17 @@ def scan_catchup_cards(session) -> list[dict]:
                 )
                 continue
 
-            seen.add(profile_url)
+            event_type = classify_event(draft_text)
+            card_key = (profile_url, event_type)
+            if card_key in seen:
+                continue
+
+            seen.add(card_key)
             cards.append({
                 "name": name or profile_url.rstrip("/").rsplit("/", 1)[-1],
                 "profile_url": profile_url,
                 "draft_text": draft_text,
-                "event_type": classify_event(draft_text),
+                "event_type": event_type,
             })
         except Exception as exc:
             logger.warning("Catch Up card %d failed: %s", index, exc)

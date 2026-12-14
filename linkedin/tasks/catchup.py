@@ -9,6 +9,7 @@ from datetime import timedelta
 from django.utils import timezone
 
 from linkedin.conf import (
+    CATCHUP_EVENT_DEDUPE_DAYS,
     CATCHUP_ENABLED,
     CATCHUP_MAX_ATTEMPTS,
 )
@@ -20,6 +21,13 @@ logger = logging.getLogger(__name__)
 
 CATCHUP_CAMPAIGN_NAME = "Catch Up"
 CATCHUP_SEQUENCE_FILE = "catchup_messages.md"
+
+# Appended to a one-off acknowledgment when the lead is already mid-sequence.
+CATCHUP_ACK_REMINDER = (
+    "Quick context too: I do retirement planning with IT professionals, and I "
+    "keep a 15-question self-assessment that shows where the gaps usually are. "
+    "It's worth a serious look when you get a few minutes — want me to send it over?"
+)
 
 
 def get_catchup_campaign(session):
@@ -47,25 +55,56 @@ def get_catchup_campaign(session):
     return campaign
 
 
-def _already_in_catchup(public_id: str) -> bool:
-    """True when the lead already has a non-failed Deal in the Catch Up campaign."""
+def _active_catchup_deal(public_id: str):
+    """Return the lead's active (CONNECTED) Catch Up Deal, if any."""
     from crm.models import Deal
 
     return (
         Deal.objects.filter(
             lead__public_identifier=public_id,
             campaign__name=CATCHUP_CAMPAIGN_NAME,
+            state=ProfileState.CONNECTED.value,
         )
-        .exclude(state=ProfileState.FAILED)
-        .exists()
+        .first()
+    )
+
+
+def _pending_or_recent_draft(profile_url: str, event_type: str):
+    """Return the draft that should absorb this card, or None for a new one.
+
+    A PENDING draft is reused so retries carry on. A draft created within
+    ``CATCHUP_EVENT_DEDUPE_DAYS`` suppresses the still-visible card; an older
+    one is treated as a new occurrence (a birthday next year).
+    """
+    pending = (
+        DraftedCatchUp.objects.filter(
+            profile_url=profile_url,
+            event_type=event_type,
+            status=DraftedCatchUp.Status.PENDING,
+        )
+        .order_by("-created_at")
+        .first()
+    )
+    if pending is not None:
+        return pending
+    cutoff = timezone.now() - timedelta(days=CATCHUP_EVENT_DEDUPE_DAYS)
+    return (
+        DraftedCatchUp.objects.filter(
+            profile_url=profile_url,
+            event_type=event_type,
+            created_at__gte=cutoff,
+        )
+        .order_by("-created_at")
+        .first()
     )
 
 
 def _should_skip(public_id: str) -> bool:
     """True when the lead must not receive a Catch Up message.
 
-    A finance opt-out is absolute. A lead already in the Catch Up campaign is
-    skipped so a second catch-up cannot stack on an active catch-up sequence.
+    A finance opt-out is absolute. A lead already in an active Catch Up
+    sequence is not skipped: a second event is sent as an acknowledgment
+    without modifying the running sequence (see ``handle_send_catchup``).
     Leads engaged in other campaigns are allowed: the card is a light-touch
     greeting and should not be withheld just because another campaign is
     already running for that person.
@@ -77,11 +116,19 @@ def _should_skip(public_id: str) -> bool:
     """
     from linkedin.optout import is_finance_opted_out
 
-    return is_finance_opted_out(public_id) or _already_in_catchup(public_id)
+    return is_finance_opted_out(public_id)
 
 
 def _jitter(seconds: float) -> float:
     return seconds * random.uniform(0.9, 1.0)
+
+
+def _acknowledgment_message(draft) -> str:
+    """Card wish plus a reminder to look at the self-assessment."""
+    wish = draft.draft_text.strip()
+    if not wish:
+        return CATCHUP_ACK_REMINDER
+    return f"{wish}\n\n{CATCHUP_ACK_REMINDER}"
 
 
 def handle_catchup_scan(task, session, qualifiers):
@@ -113,17 +160,19 @@ def handle_catchup_scan(task, session, qualifiers):
         if not public_id or _should_skip(public_id):
             continue
 
-        draft, created = DraftedCatchUp.objects.get_or_create(
-            profile_url=card["profile_url"],
-            defaults={
-                "name": card["name"],
-                "event_type": card["event_type"],
-                "draft_text": card["draft_text"],
-            },
+        draft = _pending_or_recent_draft(
+            card["profile_url"], card["event_type"],
         )
-        if not created and draft.status != DraftedCatchUp.Status.PENDING:
+        if draft is None:
+            draft = DraftedCatchUp.objects.create(
+                profile_url=card["profile_url"],
+                name=card["name"],
+                event_type=card["event_type"],
+                draft_text=card["draft_text"],
+            )
+        elif draft.status != DraftedCatchUp.Status.PENDING:
             continue
-        if not created and draft.attempts >= CATCHUP_MAX_ATTEMPTS:
+        if draft.attempts >= CATCHUP_MAX_ATTEMPTS:
             draft.status = DraftedCatchUp.Status.FAILED
             draft.save(update_fields=["status"])
             continue
@@ -155,7 +204,14 @@ def handle_catchup_scan(task, session, qualifiers):
 
 
 def handle_send_catchup(task, session, qualifiers):
-    """Send one captured Catch Up draft, then seed its follow-up sequence."""
+    """Send one captured Catch Up draft, then seed its follow-up sequence.
+
+    When the lead already has an active Catch Up sequence (a CONNECTED Deal in
+    the Catch Up campaign), the card's suggestion is sent as a one-off
+    acknowledgment and the running sequence is left untouched: its event type,
+    start anchor and step index stay exactly where they were. A lead with no
+    active sequence gets a fresh sequence for this event.
+    """
     from crm.models import Deal, Lead
     from linkedin.actions.catchup import send_catchup_message
     from linkedin.tasks.scheduler import enqueue_send_catchup, on_deal_state_entered
@@ -175,18 +231,10 @@ def handle_send_catchup(task, session, qualifiers):
         draft.save(update_fields=["status"])
         return
 
-    from linkedin.optout import is_finance_opted_out
-
-    if is_finance_opted_out(public_id):
-        draft.status = DraftedCatchUp.Status.SKIPPED
-        draft.save(update_fields=["status"])
-        logger.info("Catch Up: skipped %s (finance opt-out)", draft.name)
-        return
-
     if _should_skip(public_id):
         draft.status = DraftedCatchUp.Status.SKIPPED
         draft.save(update_fields=["status"])
-        logger.info("Catch Up: skipped %s (already engaged)", draft.name)
+        logger.info("Catch Up: skipped %s (finance opt-out)", draft.name)
         return
 
     campaign = get_catchup_campaign(session)
@@ -198,8 +246,15 @@ def handle_send_catchup(task, session, qualifiers):
         enqueue_send_catchup(draft.pk, delay_seconds=3600)
         return
 
+    active_deal = _active_catchup_deal(public_id)
+    message = (
+        _acknowledgment_message(draft)
+        if active_deal is not None
+        else draft.draft_text
+    )
+
     try:
-        send_catchup_message(session, draft.name, draft.draft_text)
+        send_catchup_message(session, draft.name, message)
     except Exception as exc:
         draft.attempts += 1
         if draft.attempts >= CATCHUP_MAX_ATTEMPTS:
@@ -218,6 +273,14 @@ def handle_send_catchup(task, session, qualifiers):
     draft.sent_at = now
     draft.attempts += 1
     draft.save(update_fields=["status", "sent_at", "attempts"])
+
+    if active_deal is not None:
+        session.linkedin_profile.record_action(ActionLog.ActionType.FOLLOW_UP, campaign)
+        logger.info(
+            "Catch Up: acknowledged %s (%s) — active sequence left untouched",
+            draft.name, draft.event_type,
+        )
+        return
 
     lead, _ = Lead.objects.get_or_create(
         public_identifier=public_id,
@@ -239,20 +302,16 @@ def handle_send_catchup(task, session, qualifiers):
         defaults={"state": ProfileState.CONNECTED.value, "profile_summary": summary},
     )
     if not created:
-        if deal.state == ProfileState.COMPLETED:
-            draft.status = DraftedCatchUp.Status.SKIPPED
-            draft.save(update_fields=["status"])
-            return
+        # The previous sequence is over (completed, failed, ...). Start a
+        # fresh sequence for this event instead of reusing stale keys.
         merged = dict(deal.profile_summary or {})
-        merged.update({
-            "seq_event_type": draft.event_type,
-            "seq_name": draft.name,
-            "seq_started_at": merged.get("seq_started_at") or now.isoformat(),
-        })
-        merged.setdefault("seq_msg_index", 0)
+        merged.update(summary)
+        merged.pop("seq_handoff_at", None)
         deal.profile_summary = merged
         deal.state = ProfileState.CONNECTED.value
-        deal.save(update_fields=["profile_summary", "state"])
+        deal.outcome = ""
+        deal.reason = ""
+        deal.save(update_fields=["profile_summary", "state", "outcome", "reason"])
 
     session.linkedin_profile.record_action(ActionLog.ActionType.FOLLOW_UP, campaign)
     on_deal_state_entered(deal)
