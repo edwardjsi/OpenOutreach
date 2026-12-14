@@ -47,10 +47,23 @@ light referral line: pass my name along, no pressure), records the FOLLOW_UP
 action, and marks the draft SENT. No survey reminder, no Deal, and no sequence
 are created for them.
 
-Example (opted-out lead, birthday card):
+The card's wish is whatever LinkedIn wrote for that event, so birthday, work
+anniversary, and new-position cards all work the same way. Examples:
 
 ```
 Happy birthday!
+
+Small note: if someone you know is looking for a plain-English second opinion on their retirement planning, feel free to pass my name along — no pressure at all.
+```
+
+```
+Congrats on your 5 year anniversary at Tata Consultancy Services!
+
+Small note: if someone you know is looking for a plain-English second opinion on their retirement planning, feel free to pass my name along — no pressure at all.
+```
+
+```
+Congrats on starting your new role at Wipro!
 
 Small note: if someone you know is looking for a plain-English second opinion on their retirement planning, feel free to pass my name along — no pressure at all.
 ```
@@ -61,5 +74,5 @@ this greeting-only exception.
 
 ## Verification
 
-- `pytest tests/test_catchup.py -q` — 36 passed.
+- `pytest tests/test_catchup.py -q` — 39 passed.
 - `pytest tests/test_optout.py -q` — 48 passed.

@@ -15,6 +15,7 @@ from linkedin.models import ActionLog, Campaign, DraftedCatchUp, Task
 from linkedin.tasks import scheduler
 from linkedin.tasks.catchup import (
     CATCHUP_CAMPAIGN_NAME,
+    _opted_out_greeting,
     handle_catchup_scan,
     handle_send_catchup,
 )
@@ -446,6 +447,21 @@ def test_send_proceeds_for_lead_engaged_in_another_campaign(fake_session):
         lead__public_identifier="alice",
         campaign__name=CATCHUP_CAMPAIGN_NAME,
     ).exists()
+
+
+@pytest.mark.parametrize(
+    "wish",
+    [
+        "Wishing you a very happy birthday!",
+        "Congrats on your 5 year anniversary at Tata Consultancy Services!",
+        "Congrats on starting your new role at Wipro!",
+    ],
+)
+def test_opted_out_greeting_keeps_any_event_wish(wish):
+    message = _opted_out_greeting(SimpleNamespace(draft_text=wish))
+    assert message.startswith(wish)
+    assert "pass my name along" in message
+    assert "15-question" not in message
 
 
 @pytest.mark.django_db
