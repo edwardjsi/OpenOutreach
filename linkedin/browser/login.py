@@ -125,6 +125,7 @@ def start_browser_session(session: "AccountSession"):
         logger.info("Loading saved session for %s", session)
 
     session.page, session.context, session.browser, session.playwright = launch_browser(storage_state=storage_state)
+    session.page.on("crash", session.mark_page_crashed)
 
     if not storage_state:
         playwright_login(session)

@@ -4,9 +4,11 @@ import logging
 from typing import Optional, Any
 from urllib.parse import urlencode
 
+from playwright.sync_api import Error as PlaywrightError
 from tenacity import retry, stop_after_attempt, wait_exponential, retry_if_exception_type
 
 from linkedin.api.voyager import parse_linkedin_voyager_response, parse_connection_degree
+from linkedin.browser.session import is_page_crash_error
 from linkedin.url_utils import url_to_public_id
 from linkedin.exceptions import (
     AuthenticationError,
@@ -44,9 +46,13 @@ class PlaywrightLinkedinAPI:
             timeout_ms: int = VOYAGER_REQUEST_TIMEOUT_MS,
     ):
         self.session = session
-        self.page = session.page
-        self.context = session.context
         self.timeout_ms = timeout_ms
+        self._bind_browser()
+
+    def _bind_browser(self):
+        """Bind to the session's current page and refresh headers from its cookies."""
+        self.page = self.session.page
+        self.context = self.session.context
 
         # Extract cookies from the browser context to get JSESSIONID for csrf-token
         cookies = self.context.cookies()
@@ -76,33 +82,44 @@ class PlaywrightLinkedinAPI:
         });
     }"""
 
-    def _fetch(self, method: str, url: str, headers: dict,
+    def _fetch(self, method: str, url: str, extra_headers: dict,
                body: str | None = None) -> _FetchResponse:
         """Run fetch() inside the browser page context.
 
         Carries all browser-injected headers (x-li-track, cookies, sec-ch-*,
         …) exactly like a real XHR. The JS-side AbortController enforces
-        the per-request deadline; if Chromium itself dies, page.evaluate
-        raises a Playwright error, the handler fails, and reconcile
-        re-creates the task on the next idle cycle.
+        the per-request deadline. If the renderer dies (``Target crashed`` /
+        ``Page crashed``), mark the session, relaunch Chromium, and retry
+        the request once on the fresh page.
         """
-        raw = self.page.evaluate(
-            self._FETCH_JS,
-            [method, url, headers, body, self.timeout_ms],
-        )
+        def evaluate():
+            headers = {**self.headers, **extra_headers}
+            return self.page.evaluate(
+                self._FETCH_JS,
+                [method, url, headers, body, self.timeout_ms],
+            )
+
+        try:
+            raw = evaluate()
+        except PlaywrightError as exc:
+            if not is_page_crash_error(exc):
+                raise
+            logger.warning("Browser page crashed during %s %s — relaunching", method, url)
+            self.session.mark_page_crashed()
+            self.session.ensure_browser()
+            self._bind_browser()
+            raw = evaluate()
         return _FetchResponse(raw)
 
     def get(self, url: str, *, headers: dict | None = None,
             params: dict | None = None) -> _FetchResponse:
-        h = {**self.headers, **(headers or {})}
         if params:
             url = f"{url}?{urlencode(params)}"
-        return self._fetch("GET", url, h)
+        return self._fetch("GET", url, headers or {})
 
     def post(self, url: str, *, headers: dict | None = None,
              data: str | None = None) -> _FetchResponse:
-        h = {**self.headers, **(headers or {})}
-        return self._fetch("POST", url, h, body=data)
+        return self._fetch("POST", url, headers or {}, body=data)
 
     def _check_profile_response(self, res: _FetchResponse, public_identifier: str) -> None:
         """Raise on auth/access errors; pass through on success."""

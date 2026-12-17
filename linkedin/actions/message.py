@@ -4,6 +4,7 @@ from typing import Dict, Any
 
 from playwright.sync_api import Error as PlaywrightError, Locator
 from linkedin.browser.nav import goto_page, human_type, dump_page_html
+from linkedin.browser.session import is_page_crash_error
 
 logger = logging.getLogger(__name__)
 
@@ -73,6 +74,8 @@ def send_raw_message(session, profile: Dict[str, Any], message: str) -> bool:
         logger.warning("Refusing to message %s: finance opt-out", public_identifier)
         return False
 
+    session.ensure_browser()
+
     if _send_message(session, profile, message):
         return True
     dump_page_html(session, profile, category="message_direct")
@@ -121,6 +124,9 @@ def _send_message(session, profile: Dict[str, Any], message: str) -> bool:
         logger.info("Message sent to %s (direct thread)", public_identifier)
         return True
     except (PlaywrightError, TimeoutError) as e:
+        if is_page_crash_error(e):
+            session.mark_page_crashed()
+            raise
         logger.error("Failed to send message to %s (direct thread) → %s", public_identifier, e)
         return False
 
@@ -155,6 +161,9 @@ def _send_message_via_api(session, profile: Dict[str, Any], message: str) -> boo
         logger.info("Message sent to %s (API fallback)", public_identifier)
         return True
     except Exception as e:
+        if is_page_crash_error(e):
+            session.mark_page_crashed()
+            raise
         logger.error("API send failed for %s → %s", public_identifier, e)
         return False
 

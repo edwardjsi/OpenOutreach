@@ -9,6 +9,7 @@ from typing import Callable
 from playwright.sync_api import Error as PlaywrightError
 from termcolor import colored
 
+from linkedin.browser.session import is_page_crash_error
 from linkedin.conf import (
     CAMPAIGN_CONFIG,
     CONNECT_UI_FAILURE_COOLDOWN_MINUTES,
@@ -146,6 +147,9 @@ def handle_connect(task, session, qualifiers):
     try:
         candidate = strategy.find_candidate(session)
     except PlaywrightError as e:
+        if is_page_crash_error(e):
+            session.mark_page_crashed()
+            raise
         _note_ui_failure(session, campaign_id, remaining, e)
         return
     if candidate is None:
@@ -225,6 +229,9 @@ def handle_connect(task, session, qualifiers):
         session.linkedin_profile.reset_connect_ui_failures()
         set_profile_state(session, public_id, ProfileState.FAILED.value)
     except PlaywrightError as e:
+        if is_page_crash_error(e):
+            session.mark_page_crashed()
+            raise
         # A stale selector or an unexpected modal must not become a visit
         # loop. Park this lead; _note_ui_failure pauses or trips the breaker.
         park_connect_attempt(session, public_id, CONNECT_UI_FAILURE_COOLDOWN_MINUTES)

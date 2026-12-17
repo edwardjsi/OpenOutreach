@@ -14,6 +14,11 @@ logger = logging.getLogger(__name__)
 _AUTH_COOKIE_NAME = "li_at"
 
 
+def is_page_crash_error(exc: BaseException) -> bool:
+    """True when a Playwright error reports a dead page/renderer process."""
+    return "crashed" in str(exc).lower()
+
+
 def random_sleep(min_val, max_val):
     delay = random.uniform(min_val, max_val)
     logger.debug(f"Pause: {delay:.2f}s")
@@ -33,6 +38,7 @@ class AccountSession:
         self.context = None
         self.browser = None
         self.playwright = None
+        self._page_crashed = False
 
     @cached_property
     def campaigns(self):
@@ -40,12 +46,38 @@ class AccountSession:
         from linkedin.models import Campaign
         return list(Campaign.objects.filter(users=self.django_user))
 
+    def mark_page_crashed(self, page=None):
+        """Flag the page as dead so ``ensure_browser()`` relaunches Chromium.
+
+        Playwright passes the crashing page to ``crash`` listeners; ignore
+        events from a page that was already replaced by a relaunch.
+        """
+        if page is not None and page is not self.page:
+            return
+        if not self._page_crashed:
+            logger.warning("Browser page crashed — relaunching on next use (%s)", self)
+        self._page_crashed = True
+
+    def _browser_alive(self) -> bool:
+        if not self.page or not self.browser:
+            return False
+        if self._page_crashed or self.page.is_closed():
+            return False
+        try:
+            return self.browser.is_connected()
+        except Exception:
+            return False
+
     def ensure_browser(self):
         """Launch or recover browser + login if needed. Call before using .page"""
         from linkedin.browser.login import start_browser_session
 
-        if not self.page or self.page.is_closed():
-            logger.debug("Launching/recovering browser for %s", self)
+        if not self._browser_alive():
+            if self.page or self.browser:
+                logger.warning("Browser unavailable — relaunching for %s", self)
+                self.close()
+            else:
+                logger.debug("Launching/recovering browser for %s", self)
             start_browser_session(session=self)
         else:
             self._maybe_refresh_cookies()
@@ -95,18 +127,25 @@ class AccountSession:
                 return
 
     def close(self):
-        if self.context:
+        resources = (
+            ("context", self.context, "close"),
+            ("browser", self.browser, "close"),
+            ("playwright", self.playwright, "stop"),
+        )
+        had_browser = any(res is not None for _, res, _ in resources)
+        clean = True
+        for name, resource, method in resources:
+            if resource is None:
+                continue
             try:
-                self.context.close()
-                if self.browser:
-                    self.browser.close()
-                if self.playwright:
-                    self.playwright.stop()
-                logger.info("Browser closed gracefully (%s)", self)
+                getattr(resource, method)()
             except Exception as e:
-                logger.debug("Error closing browser: %s", e)
-            finally:
-                self.page = self.context = self.browser = self.playwright = None
+                clean = False
+                logger.debug("Error closing %s: %s", name, e)
+        if had_browser and clean:
+            logger.info("Browser closed gracefully (%s)", self)
+        self.page = self.context = self.browser = self.playwright = None
+        self._page_crashed = False
 
         logger.info("Account session closed → %s", self)
 

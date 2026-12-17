@@ -22,6 +22,7 @@ from linkedin.conf import (
     ENABLE_ACTIVE_HOURS,
     REST_DAYS,
 )
+from linkedin.browser.session import is_page_crash_error
 from linkedin.diagnostics import failure_diagnostics
 from linkedin.exceptions import AuthenticationError
 from linkedin.ml.qualifier import BayesianQualifier
@@ -305,7 +306,9 @@ def _run_catchup_preflight(session) -> None:
     try:
         with failure_diagnostics(session):
             handle_catchup_scan(task, session, {})
-    except Exception:
+    except Exception as exc:
+        if is_page_crash_error(exc):
+            session.mark_page_crashed()
         task.mark_failed()
         logger.exception("Catch Up preflight scan failed")
         return
@@ -502,7 +505,9 @@ def run_daemon(session):
                 + "\n%s\nCheck llm_provider, ai_model, llm_api_key, and llm_api_base in Admin → Site Configuration.", e,
             )
             return
-        except Exception:
+        except Exception as exc:
+            if is_page_crash_error(exc):
+                session.mark_page_crashed()
             task.mark_failed()
             logger.exception("Task %s failed", task)
             continue
