@@ -59,7 +59,20 @@ class Lead(models.Model):
 
         urn = profile.get("urn") or None
         if urn and self.urn != urn:
-            if Lead.objects.filter(urn=urn).exclude(pk=self.pk).exists():
+            owner = Lead.objects.filter(urn=urn).exclude(pk=self.pk).first()
+            if owner is not None and not self.urn:
+                # Same member under a different slug alias (e.g. the short
+                # Catch Up vanity URL vs the canonical discovery slug). Fold
+                # the owner row into this Lead so its Deals keep the public
+                # identifier they and their queued tasks are keyed on.
+                from linkedin.db.leads import merge_leads
+
+                logger.info(
+                    "URN %s already owned by Lead %d (%s) — merging it into %s",
+                    urn, owner.pk, owner.public_identifier, self.public_identifier,
+                )
+                merge_leads(keep=self, drop=owner)
+            elif owner is not None:
                 logger.warning("URN %s already owned by another lead — skipping for %s", urn, self.public_identifier)
             else:
                 self.urn = urn

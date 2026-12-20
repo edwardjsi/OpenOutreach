@@ -110,6 +110,147 @@ def update_lead_slug(old_public_id: str, new_public_id: str):
     return updated
 
 
+_DEAL_PROGRESS_RANK = {
+    ProfileState.FAILED.value: 0,
+    ProfileState.COMPLETED.value: 1,
+    ProfileState.QUALIFIED.value: 2,
+    ProfileState.READY_TO_CONNECT.value: 3,
+    ProfileState.READY_TO_MESSAGE.value: 3,
+    ProfileState.PENDING.value: 4,
+    ProfileState.CONNECTED.value: 5,
+}
+
+
+def _repoint_pending_tasks(old_public_id: str, new_public_id: str) -> None:
+    """Rewrite PENDING task lookups from a merged lead slug to the survivor.
+
+    Tasks carry the lead slug in ``payload['public_id']``. When the old row is
+    deleted those tasks must follow the surviving row; if the survivor already
+    has an equivalent PENDING task, the duplicate is dropped so the handler
+    cannot run twice.
+    """
+    from linkedin.models import Task
+
+    if not old_public_id or not new_public_id or old_public_id == new_public_id:
+        return
+
+    pending = list(Task.objects.filter(status=Task.Status.PENDING))
+    seen = {
+        (t.task_type, (t.payload or {}).get("campaign_id"), new_public_id)
+        for t in pending
+        if (t.payload or {}).get("public_id") == new_public_id
+    }
+    for task in pending:
+        payload = dict(task.payload or {})
+        if payload.get("public_id") != old_public_id:
+            continue
+        payload["public_id"] = new_public_id
+        key = (task.task_type, payload.get("campaign_id"), new_public_id)
+        if key in seen:
+            task.delete()
+            continue
+        task.payload = payload
+        task.save(update_fields=["payload"])
+        seen.add(key)
+
+
+@transaction.atomic
+def merge_leads(keep, drop):
+    """Merge duplicate Lead *drop* into *keep* and delete *drop*.
+
+    Used when a live scrape proves both rows are the same LinkedIn member (the
+    scraped URN is already owned by *drop*). *keep* survives: its
+    ``public_identifier``/``linkedin_url`` stay because Deals and queued Task
+    payloads key on the public identifier. The URN, embedding, flags, Deals,
+    ChatMessages and pending task payloads from *drop* move onto *keep* first,
+    then *drop* is deleted.
+    """
+    from django.contrib.contenttypes.models import ContentType
+
+    from chat.models import ChatMessage
+    from crm.models import Deal, Lead
+    from linkedin.models import LinkedInProfile
+
+    if keep.pk == drop.pk:
+        return keep
+    if drop.urn and keep.urn and drop.urn != keep.urn:
+        raise ValueError(
+            f"Cannot merge Lead {drop.pk} into {keep.pk}: "
+            f"different URNs ({drop.urn} vs {keep.urn})"
+        )
+
+    fields = []
+    if drop.urn and keep.urn != drop.urn:
+        # The URN column is unique: release it from the doomed row before
+        # writing it on the survivor.
+        Lead.objects.filter(pk=drop.pk).update(urn=None)
+        keep.urn = drop.urn
+        fields.append("urn")
+    if keep.embedding is None and drop.embedding is not None:
+        keep.embedding = drop.embedding
+        fields.append("embedding")
+    if drop.disqualified and not keep.disqualified:
+        keep.disqualified = True
+        fields.append("disqualified")
+    if drop.finance_opt_out and not keep.finance_opt_out:
+        keep.finance_opt_out = True
+        keep.finance_opt_out_at = drop.finance_opt_out_at
+        keep.finance_opt_out_reason = drop.finance_opt_out_reason
+        fields.extend(["finance_opt_out", "finance_opt_out_at", "finance_opt_out_reason"])
+    elif (
+        drop.finance_opt_out
+        and keep.finance_opt_out
+        and drop.finance_opt_out_at
+        and (keep.finance_opt_out_at is None or drop.finance_opt_out_at < keep.finance_opt_out_at)
+    ):
+        keep.finance_opt_out_at = drop.finance_opt_out_at
+        fields.append("finance_opt_out_at")
+    if fields:
+        keep.save(update_fields=fields)
+
+    for deal in list(Deal.objects.filter(lead=drop)):
+        conflict = Deal.objects.filter(lead=keep, campaign_id=deal.campaign_id).first()
+        if conflict is None:
+            deal.lead = keep
+            deal.save(update_fields=["lead"])
+            continue
+        # Same member already has a Deal in this campaign: keep the more
+        # advanced one rather than hitting unique_deal_per_campaign.
+        drop_rank = _DEAL_PROGRESS_RANK.get(deal.state, 0)
+        keep_rank = _DEAL_PROGRESS_RANK.get(conflict.state, 0)
+        if drop_rank > keep_rank:
+            logger.warning(
+                "Merging %s into %s: keeping Deal %d (%s) over %d (%s)",
+                drop.public_identifier, keep.public_identifier,
+                deal.pk, deal.state, conflict.pk, conflict.state,
+            )
+            conflict.delete()
+            deal.lead = keep
+            deal.save(update_fields=["lead"])
+        else:
+            logger.warning(
+                "Merging %s into %s: keeping Deal %d (%s) over %d (%s)",
+                drop.public_identifier, keep.public_identifier,
+                conflict.pk, conflict.state, deal.pk, deal.state,
+            )
+            deal.delete()
+
+    lead_ct = ContentType.objects.get_for_model(Lead)
+    ChatMessage.objects.filter(content_type=lead_ct, object_id=drop.pk).update(
+        object_id=keep.pk,
+    )
+    LinkedInProfile.objects.filter(self_lead=drop).update(self_lead=keep)
+    _repoint_pending_tasks(drop.public_identifier, keep.public_identifier)
+
+    drop_pk = drop.pk
+    drop.delete()
+    logger.info(
+        "Merged duplicate Lead %d (%s) into Lead %d (%s)",
+        drop_pk, keep.public_identifier, keep.pk, keep.public_identifier,
+    )
+    return keep
+
+
 def disqualify_lead(public_id: str):
     """Set Lead.disqualified = True (account-level, permanent, cross-campaign)."""
     from crm.models import Lead
