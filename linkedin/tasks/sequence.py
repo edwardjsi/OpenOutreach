@@ -26,7 +26,7 @@ from datetime import datetime, timedelta
 
 from django.utils import timezone
 
-from linkedin.exceptions import SequenceTemplateError
+from linkedin.exceptions import LoginFailedError, SequenceTemplateError
 from linkedin.models import ActionLog, Campaign
 
 logger = logging.getLogger(__name__)
@@ -231,6 +231,8 @@ def handle_sequence_follow_up(task, session, deal) -> None:
     # url-only, so resolve the URN on first touch.
     try:
         deal.lead.get_urn(session)
+    except LoginFailedError:
+        raise
     except Exception:
         logger.exception("sequence follow-up: could not resolve URN for %s", public_id)
         enqueue_follow_up(campaign_id, public_id, delay_seconds=24 * 3600)
@@ -238,6 +240,8 @@ def handle_sequence_follow_up(task, session, deal) -> None:
 
     try:
         sync_conversation(session, public_id)
+    except LoginFailedError:
+        raise
     except Exception:
         logger.exception("sequence follow-up: chat sync failed for %s", public_id)
 

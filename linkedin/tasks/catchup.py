@@ -14,6 +14,7 @@ from linkedin.conf import (
     CATCHUP_MAX_ATTEMPTS,
 )
 from linkedin.enums import ProfileState
+from linkedin.exceptions import LoginFailedError
 from linkedin.models import ActionLog, DraftedCatchUp
 from linkedin.url_utils import url_to_public_id
 
@@ -144,6 +145,8 @@ def handle_catchup_scan(task, session, qualifiers):
 
     try:
         cards = scan_catchup_cards(session)
+    except LoginFailedError:
+        raise
     except Exception:
         logger.exception("Catch Up scan failed")
         enqueue_catchup_scan(delay_seconds=catchup_scan_delay_seconds())
@@ -210,6 +213,7 @@ def handle_send_catchup(task, session, qualifiers):
     from crm.models import Deal, Lead
     from linkedin.actions.catchup import send_catchup_message
     from linkedin.optout import is_finance_opted_out
+    from linkedin.unfollow import is_unfollowed_no_contact
     from linkedin.tasks.scheduler import enqueue_send_catchup, on_deal_state_entered
 
     if not CATCHUP_ENABLED:
@@ -228,6 +232,8 @@ def handle_send_catchup(task, session, qualifiers):
         return
 
     opted_out = is_finance_opted_out(public_id)
+    unfollowed = is_unfollowed_no_contact(public_id)
+    greeting_only = opted_out or unfollowed
 
     campaign = get_catchup_campaign(session)
     session.campaign = campaign
@@ -239,7 +245,7 @@ def handle_send_catchup(task, session, qualifiers):
         return
 
     active_deal = _active_catchup_deal(public_id)
-    if opted_out:
+    if greeting_only:
         message = _opted_out_greeting(draft)
     elif active_deal is not None:
         message = _acknowledgment_message(draft)
@@ -248,6 +254,8 @@ def handle_send_catchup(task, session, qualifiers):
 
     try:
         send_catchup_message(session, draft.name, message)
+    except LoginFailedError:
+        raise
     except Exception as exc:
         draft.attempts += 1
         if draft.attempts >= CATCHUP_MAX_ATTEMPTS:
@@ -267,11 +275,12 @@ def handle_send_catchup(task, session, qualifiers):
     draft.attempts += 1
     draft.save(update_fields=["status", "sent_at", "attempts"])
 
-    if opted_out:
+    if greeting_only:
         session.linkedin_profile.record_action(ActionLog.ActionType.FOLLOW_UP, campaign)
+        reason = "opted out" if opted_out else "unfollowed / no-contact"
         logger.info(
-            "Catch Up: wished %s (%s) — opted out, greeting only",
-            draft.name, draft.event_type,
+            "Catch Up: wished %s (%s) — %s, greeting only",
+            draft.name, draft.event_type, reason,
         )
         return
 

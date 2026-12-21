@@ -95,6 +95,7 @@ def _deals_at_state(session, state: ProfileState, available_only: bool = False) 
         state=state,
         campaign=session.campaign,
         lead__finance_opt_out=False,
+        lead__unfollowed_no_contact=False,
     )
     if available_only:
         qs = qs.filter(
@@ -154,6 +155,10 @@ def set_profile_state(session, public_identifier: str, new_state: str, reason: s
         deal.outcome = outcome
 
     deal.save()
+
+    if ps == ProfileState.CONNECTED and deal.lead.connected_at is None:
+        deal.lead.connected_at = timezone.now()
+        deal.lead.save(update_fields=["connected_at"])
 
     label, color, attrs = _STATE_LOG_STYLE.get(ps, ("ERROR", "red", ["bold"]))
     suffix = f" ({reason})" if reason else ""

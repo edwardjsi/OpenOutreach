@@ -4,6 +4,8 @@ import sys
 from django.core.management import call_command
 from django.core.management.base import BaseCommand
 
+from linkedin.exceptions import LoginFailedError
+
 logger = logging.getLogger(__name__)
 
 
@@ -15,10 +17,15 @@ class Command(BaseCommand):
         self._ensure_db()
         self._ensure_onboarded()
         session = self._create_session()
-        self._ensure_newsletter(session)
+        try:
+            self._ensure_newsletter(session)
 
-        from linkedin.daemon import run_daemon
-        run_daemon(session)
+            from linkedin.daemon import run_daemon
+            run_daemon(session)
+        except LoginFailedError as exc:
+            from linkedin.daemon import stop_daemon
+
+            stop_daemon("login failed during startup", error=exc)
 
     # -- Steps ---------------------------------------------------------------
 

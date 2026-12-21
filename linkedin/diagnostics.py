@@ -6,10 +6,41 @@ import logging
 import traceback
 from contextlib import contextmanager
 from datetime import datetime
+from pathlib import Path
 
-from linkedin.conf import DIAGNOSTICS_DIR
+from linkedin.conf import DIAGNOSTICS_DIR, ROOT_DIR
 
 logger = logging.getLogger(__name__)
+
+# Durable record of the last fatal stop reason. `data/` is the mounted volume
+# in Docker, so the report survives a stopped/recreated container.
+DAEMON_STOP_FILE = ROOT_DIR / "data" / "daemon-stop.txt"
+
+
+def write_daemon_stop_report(reason: str, error: BaseException | None = None, task=None) -> Path:
+    """Persist a clear daemon stop summary (error type, message, task, traceback)."""
+    lines = [
+        f"Daemon stopped at {datetime.now().strftime('%Y-%m-%d %H:%M:%S')}",
+        f"Reason: {reason}",
+    ]
+    if error is not None:
+        lines.append(f"Error: {type(error).__name__}: {error}")
+    if task is not None:
+        lines.append(f"Task: {task}")
+        for field in ("pk", "task_type", "status", "payload"):
+            try:
+                value = getattr(task, field)
+            except Exception:
+                continue
+            lines.append(f"{field}: {value}")
+    if error is not None:
+        lines.append("")
+        lines.append("Traceback:")
+        tb = "".join(traceback.format_exception(type(error), error, error.__traceback__))
+        lines.extend(tb.rstrip().splitlines())
+    DAEMON_STOP_FILE.parent.mkdir(parents=True, exist_ok=True)
+    DAEMON_STOP_FILE.write_text("\n".join(lines) + "\n")
+    return DAEMON_STOP_FILE
 
 
 def capture_failure(session, error: BaseException) -> None:

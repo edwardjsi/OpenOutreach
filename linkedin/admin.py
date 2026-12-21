@@ -2,6 +2,7 @@
 from django.contrib import admin
 
 from chat.models import ChatMessage
+from crm.models import Deal, Lead
 
 from linkedin.models import ActionLog, Campaign, LinkedInProfile, SearchKeyword, SiteConfig, Task
 
@@ -65,3 +66,25 @@ class ChatMessageAdmin(admin.ModelAdmin):
     raw_id_fields = ("owner", "answer_to", "topic")
     date_hierarchy = "creation_date"
     readonly_fields = ("content_type", "object_id", "content", "owner", "creation_date")
+
+
+@admin.register(Lead)
+class LeadAdmin(admin.ModelAdmin):
+    list_display = (
+        "public_identifier",
+        "connected_at",
+        "unfollowed_no_contact",
+        "finance_opt_out",
+        "disqualified",
+        "urn",
+    )
+    list_filter = ("unfollowed_no_contact", "finance_opt_out", "disqualified")
+    search_fields = ("public_identifier", "urn", "linkedin_url")
+
+
+@admin.register(Deal)
+class DealAdmin(admin.ModelAdmin):
+    list_display = ("lead", "campaign", "state", "outcome", "update_date")
+    list_filter = ("campaign", "state", "outcome")
+    search_fields = ("lead__public_identifier", "lead__urn")
+    raw_id_fields = ("lead", "campaign")

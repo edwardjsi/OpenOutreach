@@ -14,6 +14,7 @@ from termcolor import colored
 
 from linkedin.db.deals import deal_to_send_profile, set_profile_state
 from linkedin.enums import ProfileState
+from linkedin.exceptions import LoginFailedError
 from linkedin.models import ActionLog
 
 logger = logging.getLogger(__name__)
@@ -48,9 +49,15 @@ def handle_send_intro(task, session, qualifiers):
     )
 
     from linkedin.optout import enforce_finance_optout
+    from linkedin.unfollow import enforce_unfollowed
 
     if enforce_finance_optout(deal.lead):
         logger.info("[%s] send_intro %s: finance opt-out — skipping", campaign, public_id)
+        _schedule_next(campaign, session)
+        return
+
+    if enforce_unfollowed(deal.lead):
+        logger.info("[%s] send_intro %s: unfollowed / no-contact — skipping", campaign, public_id)
         _schedule_next(campaign, session)
         return
 
@@ -124,6 +131,8 @@ def _resolve_name(deal, session, summary) -> str:
         return ""
     try:
         profile = deal.lead.get_profile(session)
+    except LoginFailedError:
+        raise
     except Exception:
         logger.exception("send_intro %s: profile fetch failed", deal.lead.public_identifier)
         return ""

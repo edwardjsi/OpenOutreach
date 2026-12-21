@@ -94,10 +94,17 @@ def handle_follow_up(task, session, qualifiers):
         return
 
     from linkedin.optout import enforce_finance_optout
+    from linkedin.unfollow import enforce_unfollowed
 
     if enforce_finance_optout(deal.lead):
         logger.info(
             "[%s] follow_up %s: finance opt-out — closing", session.campaign, public_id,
+        )
+        return
+
+    if enforce_unfollowed(deal.lead):
+        logger.info(
+            "[%s] follow_up %s: unfollowed / no-contact — closing", session.campaign, public_id,
         )
         return
 

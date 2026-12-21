@@ -3,6 +3,11 @@ class AuthenticationError(Exception):
     pass
 
 
+class LoginFailedError(Exception):
+    """Browser could not establish or verify a logged-in LinkedIn session."""
+    pass
+
+
 class TerminalStateError(Exception):
     """Profile is already done or dead — caller must skip it"""
     pass

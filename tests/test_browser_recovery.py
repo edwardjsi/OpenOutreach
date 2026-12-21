@@ -288,3 +288,63 @@ def test_start_browser_session_registers_crash_listener(monkeypatch):
     login.start_browser_session(session)
 
     page.on.assert_called_once_with("crash", session.mark_page_crashed)
+
+
+def test_start_browser_session_raises_login_failed_error_for_invalid_saved_session(monkeypatch):
+    from linkedin.browser import login
+    from linkedin.exceptions import LoginFailedError
+
+    class _LinkedInProfile:
+        linkedin_username = "test@example.com"
+        cookie_data = {"cookies": []}
+
+        def refresh_from_db(self, fields=None):
+            pass
+
+    session = AccountSession(_Profile())
+    session.linkedin_profile = _LinkedInProfile()
+    session.close = MagicMock()
+    monkeypatch.setattr(
+        login, "launch_browser",
+        lambda storage_state=None: (MagicMock(), MagicMock(), MagicMock(), MagicMock()),
+    )
+    monkeypatch.setattr(
+        login, "goto_page",
+        MagicMock(side_effect=RuntimeError(
+            "Saved session invalid → expected '/feed' | got 'https://www.linkedin.com/login/'",
+        )),
+    )
+
+    with pytest.raises(LoginFailedError, match="Saved session invalid"):
+        login.start_browser_session(session)
+
+    session.close.assert_called_once()
+
+
+def test_start_browser_session_raises_login_failed_error_for_failed_login(monkeypatch):
+    from linkedin.browser import login
+    from linkedin.exceptions import LoginFailedError
+
+    class _LinkedInProfile:
+        linkedin_username = "test@example.com"
+        cookie_data = None
+
+        def refresh_from_db(self, fields=None):
+            pass
+
+    session = AccountSession(_Profile())
+    session.linkedin_profile = _LinkedInProfile()
+    session.close = MagicMock()
+    monkeypatch.setattr(
+        login, "launch_browser",
+        lambda storage_state=None: (MagicMock(), MagicMock(), MagicMock(), MagicMock()),
+    )
+    monkeypatch.setattr(
+        login, "playwright_login",
+        MagicMock(side_effect=RuntimeError("Login failed – no redirect to feed")),
+    )
+
+    with pytest.raises(LoginFailedError, match="Login failed"):
+        login.start_browser_session(session)
+
+    session.close.assert_called_once()

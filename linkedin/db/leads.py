@@ -7,6 +7,7 @@ from django.db import transaction
 
 from linkedin.url_utils import url_to_public_id, public_id_to_url
 from linkedin.enums import ProfileState
+from linkedin.exceptions import LoginFailedError
 
 logger = logging.getLogger(__name__)
 
@@ -89,6 +90,7 @@ def get_leads_for_qualification(session) -> list:
     leads = Lead.objects.filter(
         disqualified=False,
         finance_opt_out=False,
+        unfollowed_no_contact=False,
     ).exclude(
         deal__campaign=session.campaign,
     )
@@ -205,6 +207,22 @@ def merge_leads(keep, drop):
     ):
         keep.finance_opt_out_at = drop.finance_opt_out_at
         fields.append("finance_opt_out_at")
+    if drop.connected_at and (keep.connected_at is None or drop.connected_at < keep.connected_at):
+        keep.connected_at = drop.connected_at
+        fields.append("connected_at")
+    if drop.unfollowed_no_contact and not keep.unfollowed_no_contact:
+        keep.unfollowed_no_contact = True
+        keep.unfollowed_at = drop.unfollowed_at
+        keep.unfollowed_reason = drop.unfollowed_reason
+        fields.extend(["unfollowed_no_contact", "unfollowed_at", "unfollowed_reason"])
+    elif (
+        drop.unfollowed_no_contact
+        and keep.unfollowed_no_contact
+        and drop.unfollowed_at
+        and (keep.unfollowed_at is None or drop.unfollowed_at < keep.unfollowed_at)
+    ):
+        keep.unfollowed_at = drop.unfollowed_at
+        fields.append("unfollowed_at")
     if fields:
         keep.save(update_fields=fields)
 
@@ -296,6 +314,8 @@ def discover_and_enrich(session, urls):
 
         try:
             profile, _raw = api.get_profile(profile_url=url)
+        except LoginFailedError:
+            raise
         except Exception:
             logger.warning("Voyager API failed for %s — skipping", url)
             continue

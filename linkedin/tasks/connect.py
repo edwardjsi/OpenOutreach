@@ -159,9 +159,15 @@ def handle_connect(task, session, qualifiers):
     public_id = candidate["public_identifier"]
 
     from linkedin.optout import is_finance_opted_out
+    from linkedin.unfollow import is_unfollowed_no_contact
 
     if is_finance_opted_out(public_id):
         logger.info("connect skipped for %s: finance opt-out", public_id)
+        _reschedule()
+        return
+
+    if is_unfollowed_no_contact(public_id):
+        logger.info("connect skipped for %s: unfollowed / no-contact", public_id)
         _reschedule()
         return
 

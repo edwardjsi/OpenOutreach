@@ -15,6 +15,7 @@ class Outcome(models.TextChoices):
     UNRESPONSIVE = "unresponsive"
     UNKNOWN = "unknown"
     OPTED_OUT = "opted_out"
+    UNFOLLOWED = "unfollowed"
 
 
 class Deal(models.Model):

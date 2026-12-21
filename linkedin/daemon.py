@@ -24,7 +24,7 @@ from linkedin.conf import (
 )
 from linkedin.browser.session import is_page_crash_error
 from linkedin.diagnostics import failure_diagnostics
-from linkedin.exceptions import AuthenticationError
+from linkedin.exceptions import AuthenticationError, LoginFailedError
 from linkedin.ml.qualifier import BayesianQualifier
 from linkedin.models import Task
 from linkedin.tasks.catchup import (
@@ -51,6 +51,58 @@ _HANDLERS = {
 
 HEARTBEAT_INTERVAL = 300  # 5 minutes
 HEARTBEAT_SLICE = 60      # wake every minute during long sleeps
+
+# Stop the daemon if the exact same task error (type + message) happens more
+# than this many times in a row.
+REPEATED_ERROR_LIMIT = 3
+
+
+class _RepeatedErrorTracker:
+    """Count consecutive occurrences of the same task error."""
+
+    def __init__(self, limit: int = REPEATED_ERROR_LIMIT):
+        self.limit = limit
+        self._signature: str | None = None
+        self.count = 0
+
+    def record(self, exc: BaseException) -> int:
+        signature = f"{type(exc).__name__}: {exc}"
+        if signature == self._signature:
+            self.count += 1
+        else:
+            self._signature = signature
+            self.count = 1
+        return self.count
+
+    def exceeded(self) -> bool:
+        return self.count > self.limit
+
+    def reset(self) -> None:
+        self._signature = None
+        self.count = 0
+
+
+def stop_daemon(reason: str, *, error: BaseException | None = None, task=None) -> None:
+    """Log a clear stop reason and persist a report for later debugging."""
+    from linkedin.diagnostics import write_daemon_stop_report
+
+    detail = reason
+    if error is not None:
+        detail = f"{detail}: {type(error).__name__}: {error}"
+    if task is not None:
+        detail = f"{detail} (task {task})"
+
+    headline = colored(f"Daemon stopped — {detail}", "red", attrs=["bold"])
+    if error is not None:
+        logger.exception(headline)
+    else:
+        logger.error(headline)
+
+    try:
+        path = write_daemon_stop_report(detail, error=error, task=task)
+        logger.error("Daemon stop report saved → %s", path)
+    except Exception as report_exc:
+        logger.debug("Could not write daemon stop report: %s", report_exc)
 
 
 # ── Cloud promo ──────────────────────────────────────────────────────
@@ -306,6 +358,9 @@ def _run_catchup_preflight(session) -> None:
     try:
         with failure_diagnostics(session):
             handle_catchup_scan(task, session, {})
+    except LoginFailedError:
+        task.mark_failed()
+        raise
     except Exception as exc:
         if is_page_crash_error(exc):
             session.mark_page_crashed()
@@ -372,7 +427,11 @@ def run_daemon(session):
     scheduler.align_pending_catchup_scans()
     scanned = scheduler.catchup_scan_ran_today()
     if not scanned:
-        _run_catchup_preflight(session)
+        try:
+            _run_catchup_preflight(session)
+        except LoginFailedError as exc:
+            stop_daemon("login failed during Catch Up preflight", error=exc)
+            return
         scanned = scheduler.catchup_scan_ran_today()
 
     # Open today's connect window once per UTC day. A restart inside the
@@ -413,6 +472,7 @@ def run_daemon(session):
     cloud_promo = _CloudPromoRotator(interval=60)
     heartbeat = Heartbeat()
     rhythm = _HumanRhythmBreak(heartbeat)
+    repeated_errors = _RepeatedErrorTracker()
 
     # Single-threaded: one task at a time, no concurrent enqueuing,
     # so sleeping until the next scheduled_at is safe.
@@ -488,30 +548,55 @@ def run_daemon(session):
         try:
             with failure_diagnostics(session):
                 handler(task, session, qualifiers)
-        except AuthenticationError:
+        except AuthenticationError as exc:
             logger.warning("Session expired during %s — re-authenticating", task)
             try:
                 session.reauthenticate()
-            except Exception:
-                logger.exception("Re-authentication failed for %s", task)
-            # Either way, mark this task FAILED; reconcile will re-create a
-            # fresh task for the deal on the next idle cycle.
+            except Exception as reauth_exc:
+                task.mark_failed()
+                stop_daemon("re-authentication failed", error=reauth_exc, task=task)
+                return
+            # Re-authenticated cleanly; mark this task FAILED so reconcile
+            # retries it against the fresh session.
             task.mark_failed()
+            repeats = repeated_errors.record(exc)
+            if repeated_errors.exceeded():
+                stop_daemon(
+                    f"same error persisted {repeats} times (limit {repeated_errors.limit})",
+                    error=exc, task=task,
+                )
+                return
             continue
         except ModelHTTPError as e:
             task.mark_failed()
-            logger.error(
-                colored("Daemon stopped — LLM API error", "red", attrs=["bold"])
-                + "\n%s\nCheck llm_provider, ai_model, llm_api_key, and llm_api_base in Admin → Site Configuration.", e,
+            stop_daemon(
+                "LLM API error — check llm_provider, ai_model, llm_api_key, "
+                "and llm_api_base in Admin → Site Configuration",
+                error=e, task=task,
             )
+            return
+        except LoginFailedError as exc:
+            task.mark_failed()
+            stop_daemon("login failed", error=exc, task=task)
             return
         except Exception as exc:
             if is_page_crash_error(exc):
                 session.mark_page_crashed()
             task.mark_failed()
-            logger.exception("Task %s failed", task)
+            repeats = repeated_errors.record(exc)
+            if repeated_errors.exceeded():
+                stop_daemon(
+                    f"same error persisted {repeats} times (limit {repeated_errors.limit})",
+                    error=exc, task=task,
+                )
+                return
+            logger.exception(
+                "Task %s failed (same error %d/%d)",
+                task, repeats, repeated_errors.limit,
+            )
             continue
 
         task.mark_completed()
+        repeated_errors.reset()
         cloud_promo.maybe_log()
         rhythm.maybe_break(runtime.remaining())

@@ -5,6 +5,7 @@ from typing import Dict, Any
 from playwright.sync_api import Error as PlaywrightError, Locator
 from linkedin.browser.nav import goto_page, human_type, dump_page_html
 from linkedin.browser.session import is_page_crash_error
+from linkedin.exceptions import LoginFailedError
 
 logger = logging.getLogger(__name__)
 
@@ -69,9 +70,14 @@ def send_raw_message(session, profile: Dict[str, Any], message: str) -> bool:
     public_identifier = profile.get("public_identifier")
 
     from linkedin.optout import is_finance_opted_out
+    from linkedin.unfollow import is_unfollowed_no_contact
 
     if is_finance_opted_out(public_identifier):
         logger.warning("Refusing to message %s: finance opt-out", public_identifier)
+        return False
+
+    if is_unfollowed_no_contact(public_identifier):
+        logger.warning("Refusing to message %s: unfollowed / no-contact", public_identifier)
         return False
 
     session.ensure_browser()
@@ -160,6 +166,8 @@ def _send_message_via_api(session, profile: Dict[str, Any], message: str) -> boo
         send_message(api, conversation_urn, message, mailbox_urn)
         logger.info("Message sent to %s (API fallback)", public_identifier)
         return True
+    except LoginFailedError:
+        raise
     except Exception as e:
         if is_page_crash_error(e):
             session.mark_page_crashed()

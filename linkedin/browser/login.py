@@ -7,6 +7,7 @@ from playwright_stealth import Stealth
 from termcolor import colored
 
 from linkedin.browser.nav import goto_page, human_type, resolve_locator
+from linkedin.exceptions import LoginFailedError, SkipProfile
 from linkedin.conf import (
     BROWSER_DEFAULT_TIMEOUT_MS,
     BROWSER_LOGIN_TIMEOUT_MS,
@@ -127,21 +128,25 @@ def start_browser_session(session: "AccountSession"):
     session.page, session.context, session.browser, session.playwright = launch_browser(storage_state=storage_state)
     session.page.on("crash", session.mark_page_crashed)
 
-    if not storage_state:
-        playwright_login(session)
-        _save_cookies(session)
-        logger.info(colored("Login successful – session saved", "green", attrs=["bold"]))
-    else:
-        # Use the robust navigation helper to load the feed and verify the URL.
-        # This avoids the default "load" wait which can hang on LinkedIn's heavy page.
-        goto_page(
-            session,
-            action=lambda: session.page.goto(LINKEDIN_FEED_URL),
-            expected_url_pattern="/feed",
-            timeout=BROWSER_DEFAULT_TIMEOUT_MS,
-            error_message="Saved session invalid",
-        )
-        dismiss_comply_gate(session.page)
+    try:
+        if not storage_state:
+            playwright_login(session)
+            _save_cookies(session)
+            logger.info(colored("Login successful – session saved", "green", attrs=["bold"]))
+        else:
+            # Use the robust navigation helper to load the feed and verify the URL.
+            # This avoids the default "load" wait which can hang on LinkedIn's heavy page.
+            goto_page(
+                session,
+                action=lambda: session.page.goto(LINKEDIN_FEED_URL),
+                expected_url_pattern="/feed",
+                timeout=BROWSER_DEFAULT_TIMEOUT_MS,
+                error_message="Saved session invalid",
+            )
+            dismiss_comply_gate(session.page)
+    except (RuntimeError, SkipProfile) as exc:
+        session.close()
+        raise LoginFailedError(str(exc)) from exc
 
     # "domcontentloaded" — "load" waits for every subresource (analytics
     # beacons, lazy media) and on LinkedIn that event may never fire,

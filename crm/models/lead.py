@@ -23,6 +23,13 @@ class Lead(models.Model):
     finance_opt_out = models.BooleanField(default=False)
     finance_opt_out_at = models.DateTimeField(null=True, blank=True)
     finance_opt_out_reason = models.TextField(blank=True, default="")
+    # Accepted connection tracking and unfollow suppression.
+    # An unfollowed lead is excluded from outreach and receives only
+    # greeting-only wishes in Catch Up (same as finance_opt_out).
+    connected_at = models.DateTimeField(null=True, blank=True)
+    unfollowed_no_contact = models.BooleanField(default=False)
+    unfollowed_at = models.DateTimeField(null=True, blank=True)
+    unfollowed_reason = models.TextField(blank=True, default="")
     creation_date = models.DateTimeField(default=timezone.now)
     update_date = models.DateTimeField(auto_now=True)
 
@@ -155,9 +162,9 @@ class Lead(models.Model):
 
         label_by_lead: dict[int, int] = {}
         for lid, state, outcome in deals:
-            if outcome == Outcome.OPTED_OUT:
-                # A refusal says nothing about qualification quality; keep it
-                # out of the GP training set.
+            if outcome in (Outcome.OPTED_OUT, Outcome.UNFOLLOWED):
+                # A refusal or unfollow says nothing about qualification quality;
+                # keep it out of the GP training set.
                 continue
             if state == ProfileState.FAILED:
                 if outcome == Outcome.WRONG_FIT:
